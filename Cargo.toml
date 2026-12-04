@@ -6,7 +6,6 @@ authors = ["Jeff Garzik <jgarzik@pobox.com>"]
 description = "A BASIC native code compiler (x86-64, aarch64) targeting 1980s-era BASIC dialects"
 license = "MIT"
 repository = "https://github.com/jgarzik/xbasic64"
-homepage = "https://github.com/jgarzik/xbasic64"
 documentation = "https://docs.rs/xbasic64"
 readme = "README.md"
 keywords = ["basic", "compiler", "x86-64", "aarch64", "retro"]
@@ -31,11 +30,11 @@ default = []
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 # Pinned exactly: Cranelift's API changes between minor releases.
-cranelift-codegen = { version = "=0.136.2", default-features = false, features = ["std", "x86", "arm64", "unwind"] }
-cranelift-frontend = "=0.136.2"
-cranelift-jit = "=0.136.2"
-cranelift-module = "=0.136.2"
-cranelift-object = "=0.136.2"
+cranelift-codegen = { version = "0.136", default-features = false, features = ["std", "x86", "arm64", "unwind"] }
+cranelift-frontend = "0.136"
+cranelift-jit = "0.136"
+cranelift-module = "0.136"
+cranelift-object = "0.136"
 target-lexicon = "0.13"
 
 [dev-dependencies]
