@@ -13,11 +13,17 @@ keywords = ["basic", "compiler", "x86-64", "aarch64", "retro"]
 categories = ["compilers", "command-line-utilities", "development-tools"]
 rust-version = "1.96"
 
-# The runtime library is a member, so that clippy and its unit tests cover
-# it; build.rs builds the copy programs link against.
-[workspace]
-members = ["rt"]
-default-members = [".", "rt"]
+# The runtime library is the package's [lib] target so that `xbasic64 run`
+# (the JIT), clippy, and its unit tests cover it while everything packages into
+# one crate; build.rs builds the standalone no_std copy executables link against.
+[lib]
+name = "xbasic64_rt"
+path = "rt/src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "xbasic64"
+path = "src/main.rs"
 
 [features]
 default = []
@@ -31,20 +37,9 @@ cranelift-jit = "=0.136.2"
 cranelift-module = "=0.136.2"
 cranelift-object = "=0.136.2"
 target-lexicon = "0.13"
-# The runtime, linked into the compiler too, for `xbasic64 run`; programs
-# compiled to executables link the copy build.rs builds.
-xbasic64-rt = { path = "rt", features = ["host"] }
 
 [dev-dependencies]
 tempfile = "3"
-
-# The runtime as programs get it -- build.rs builds it optimized, without
-# overflow checks or debug assertions -- even in a debug compiler, which runs
-# it in-process for `xbasic64 run`.
-[profile.dev.package.xbasic64-rt]
-opt-level = 3
-debug-assertions = false
-overflow-checks = false
 
 [profile.release]
 lto = true

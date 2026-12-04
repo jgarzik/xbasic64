@@ -783,12 +783,4 @@ dependencies = [
  "cranelift-object",
  "target-lexicon",
  "tempfile",
- "xbasic64-rt",
-]
-
-[[package]]
-name = "xbasic64-rt"
-version = "1.2.0"
-dependencies = [
- "tempfile",
 ]
