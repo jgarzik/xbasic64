@@ -64,7 +64,8 @@ Source → Lexer → Parser → Sema → CodeGen → Object → Executable
   reach `raise_with_code`" and `fresh` exactly "can reach `alloc_str`"
 - **jit.rs** - `xbasic64 run`: the same lowering (`codegen::lower`) into a
   cranelift-jit `JITModule`, then main is called in-process. The runtime is
-  the `rt` crate linked into the compiler (feature `host`); `symbols()` gives
+  the package's `xbasic64_rt` `[lib]` target (`rt/src/lib.rs`) linked into the
+  compiler; `symbols()` gives
   the JIT the address of every helper, runtime word and message, and C
   function generated code names, since an executable exports none by name
 - **main.rs** - CLI driver: reads source, runs the pipeline, writes the object
@@ -84,7 +85,7 @@ streams, errno, 64-bit seeks, locking, the clock). One module per area:
 reading), `string`, `data`, `file` (files and the console as file 0), `input`,
 `using`, `math`, `print`. Helpers are defined with `export!` under the names
 and signatures `rtsig.rs` lists. Its unit tests run with std (`cargo test`
-covers the workspace). In the runtime:
+covers `[lib]`, `[[bin]]`, and integration tests). In the runtime:
 
 - **No `core::fmt`** outside tests: it adds tens of KB to every program.
   Numbers are formatted with the C library's `snprintf`, as the asm runtime

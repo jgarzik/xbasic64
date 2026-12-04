@@ -155,9 +155,10 @@ pub fn alloc_str(len: usize) -> *mut u8 {
     p
 }
 
-/// A program's: in the compiler's own process (`host`, for `xbasic64 run`)
+/// A program's: in the compiler's own process (for `xbasic64 run`)
 /// std's handler is the one, and the unit tests have std's too.
-#[cfg(not(any(test, feature = "host")))]
+/// Only `build.rs` sets `rt_standalone` when building `rt.o`.
+#[cfg(rt_standalone)]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { sys::abort() }

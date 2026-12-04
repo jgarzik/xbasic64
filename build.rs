@@ -15,6 +15,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=rt/src");
+    println!("cargo:rustc-check-cfg=cfg(rt_standalone)");
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     build_rt(&out);
 }
@@ -31,11 +32,12 @@ fn build_rt(out: &std::path::Path) {
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let target = env::var("TARGET").expect("cargo sets TARGET");
     let lib = out.join("rt.a");
-    // rustc is run directly, so rt/Cargo.toml is not read: the edition here
-    // must be the one declared there, which clippy and the unit tests use.
+    // rustc is run directly, so Cargo.toml is not read: the edition here
+    // must match Cargo.toml's, which clippy and the unit tests use.
     let output = Command::new(rustc)
         .args(["--edition", "2024", "--crate-type", "staticlib"])
         .args(["--crate-name", "xbasic64_rt", "--target", &target])
+        .args(["--cfg", "rt_standalone"])
         .args(["-C", "opt-level=3", "-C", "panic=abort", "-C", "lto=fat"])
         .args(["-C", "codegen-units=1", "-C", "debug-assertions=off"])
         .args(["-C", "overflow-checks=off"])
