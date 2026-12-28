@@ -182,6 +182,16 @@ impl FnGen<'_> {
                 None => Loc::Data(self.cg.global(&format!("_arr_{}", mangle(&name)), bytes), 0),
             };
             let info = ArrayInfo { loc, ndims: rank };
+            // Populate record element widths up front so references lowered
+            // textually before DIM (reached via GOTO/GOSUB) know the stride.
+            if let Some(ty @ TypeRef::Record(_)) = self.cg.symbols.typed_var(&scope, &name) {
+                let words = self.cg.symbols.type_words(ty);
+                if self.current_proc.is_some() {
+                    self.proc_record_elem_words.insert(name.clone(), words);
+                } else {
+                    self.cg.record_elem_words.insert(name.clone(), words);
+                }
+            }
             if self.current_proc.is_some() {
                 self.proc_arrays.insert(name, info);
             } else {

@@ -122,10 +122,11 @@ pub static HELPERS: &[RtHelper] = &[
     fallible(h("_rt_file_print_char", &[I64, I64], &[])),
     fallible(h("_rt_file_print_newline", &[I64], &[])),
     // PRINT USING: (file, format pointer, format length), then each value
-    h("_rt_using_start", &[I64, I64, I64], &[]),
+    fallible(h("_rt_using_start", &[I64, I64, I64], &[])),
     fallible(h("_rt_using_num", &[F64], &[])),
     fallible(h("_rt_using_str", &[I64, I64], &[])),
     fallible(h("_rt_using_end", &[], &[])),
+    h("_rt_using_abort", &[], &[]),
     // Files
     // (name pointer, name length, mode, file)
     fallible(h("_rt_file_open", &[I64, I64, I64, I64], &[])),

@@ -111,6 +111,22 @@ impl FnGen<'_> {
         self.b.ins().jump(zinit, &[]);
         self.b.switch_to_block(start);
 
+        // Save `_gosub_sp` before parameter coercion/copying: a trapped error
+        // in the prologue unwinds straight to `exit`, which restores from this
+        // slot.
+        let gosub_mark = if self.cg.traps && self.cg.gosub_used {
+            let slot = self.stack_slot(8);
+            let sp = self.global_addr("_gosub_sp", 8);
+            let v = self
+                .b
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), sp, 0);
+            self.b.ins().stack_store(types::I64, v, slot, 0);
+            Some(slot)
+        } else {
+            None
+        };
+
         let mut args = args.into_iter();
         for p in params {
             let pname = p.name.clone();
@@ -215,22 +231,6 @@ impl FnGen<'_> {
             );
         }
 
-        // A RESUME <label> leaves this procedure through its epilogue, with
-        // any GOSUB it made still on the GOSUB stack; the stack pointer goes
-        // back to where it was on entry, so they do not outlive it.
-        let gosub_mark = if self.cg.traps && self.cg.gosub_used {
-            let slot = self.stack_slot(8);
-            let sp = self.global_addr("_gosub_sp", 8);
-            let v = self
-                .b
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), sp, 0);
-            self.b.ins().stack_store(types::I64, v, slot, 0);
-            Some(slot)
-        } else {
-            None
-        };
-
         self.begin_gosub_scope(body);
         for s in body {
             self.gen_stmt(s);
@@ -246,6 +246,37 @@ impl FnGen<'_> {
             None => {
                 self.b.ins().return_(&[]);
             }
+            Some(DataType::String) => {
+                let info = self.proc_vars[name];
+                let (p, raw) = self.load_str_raw(info.loc);
+                let l = self.b.ins().band_imm_s(raw, !OWNED);
+                // The caller always frees a FUNCTION's string result. Copy a
+                // non-owned, non-null pointer (e.g. a FIELD alias into recbuf)
+                // so the caller never calls free() on an interior pointer.
+                let owned = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, raw, 0);
+                let is_null = self.b.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                let ok = self.b.ins().bor(owned, is_null);
+                let dup = self.b.create_block();
+                let ret_b = self.b.create_block();
+                self.b.append_block_param(ret_b, types::I64);
+                self.b.append_block_param(ret_b, types::I64);
+                self.b.ins().brif(
+                    ok,
+                    ret_b,
+                    &[BlockArg::Value(p), BlockArg::Value(l)],
+                    dup,
+                    &[],
+                );
+                self.switch_sealed(dup);
+                let r = self.call("_rt_strdup", &[p, l]);
+                self.b
+                    .ins()
+                    .jump(ret_b, &[BlockArg::Value(r[0]), BlockArg::Value(r[1])]);
+                self.switch_sealed(ret_b);
+                let rp = self.b.block_params(ret_b)[0];
+                let rl = self.b.block_params(ret_b)[1];
+                self.b.ins().return_(&[rp, rl]);
+            }
             Some(t) => {
                 let val = match self.ssa.get(name.as_str()).copied() {
                     Some((var, t)) => Val::Num(t, self.b.use_var(var)),
@@ -254,11 +285,7 @@ impl FnGen<'_> {
                         self.load_val(t, info.loc)
                     }
                 };
-                let rets = match val {
-                    Val::Str(p, l) => vec![p, l],
-                    Val::Num(_, v) => vec![v],
-                };
-                self.b.ins().return_(&rets);
+                self.b.ins().return_(&[val.num()]);
             }
         }
 
@@ -350,8 +377,10 @@ impl FnGen<'_> {
         // here, and are freed after the call -- or on the way to the fault
         // block, by a check while an argument is evaluated or after the call.
         let mark = self.str_slots.len();
-        // Arrays an element of which is passed by reference.
-        let mut locked = Vec::new();
+        // Arrays an element of which is passed by reference: locked as soon
+        // as each element address is taken, so a FUNCTION in a later argument
+        // cannot ERASE or REDIM the array out from under the pointer.
+        let lock_mark = self.locked_arrays.len();
         // Fixed-length strings passed as such temporaries, and their widths.
         let mut copy_backs = Vec::new();
         for (arg, p) in args.iter().zip(&params) {
@@ -374,7 +403,12 @@ impl FnGen<'_> {
                         .record_addr(arg)
                         .expect("sema checked a record argument");
                     vals.push(a);
-                    locked.extend(self.indexed_array(arg));
+                    if self.cg.opts.checks
+                        && let Some(info) = self.indexed_array(arg)
+                    {
+                        self.add_lock(info, 1);
+                        self.locked_arrays.push(info);
+                    }
                 }
                 Pass::Pointer => {
                     // A variable, an array element or a field of the
@@ -405,7 +439,12 @@ impl FnGen<'_> {
                     match self.lvalue_addr(arg, ty) {
                         Some(a) => {
                             vals.push(a);
-                            locked.extend(self.indexed_array(arg));
+                            if self.cg.opts.checks
+                                && let Some(info) = self.indexed_array(arg)
+                            {
+                                self.add_lock(info, 1);
+                                self.locked_arrays.push(info);
+                            }
                         }
                         None => {
                             let v = self.gen_expr(arg);
@@ -444,20 +483,12 @@ impl FnGen<'_> {
         let sym = format!("_proc_{}", mangle(&upper));
         let id = self.cg.funcs[&sym];
         let fref = self.func_ref(id);
-        // The arrays are locked while the call runs, so that ERASE or
-        // REDIM cannot free an element under its parameter. Every argument
-        // is evaluated first, and the lock comes off before an error the
-        // call left pending is looked at, so no path leaves it on.
-        if !self.cg.opts.checks {
-            locked.clear();
-        }
-        for info in &locked {
-            self.add_lock(*info, 1);
-        }
         let inst = self.b.ins().call(fref, &vals);
         let rets = self.b.inst_results(inst).to_vec();
-        for info in &locked {
-            self.add_lock(*info, -1);
+        // Unlock before looking at any error the call left pending, so no
+        // path leaves an array locked.
+        for info in self.locked_arrays.split_off(lock_mark) {
+            self.add_lock(info, -1);
         }
         // The procedure's statements stored lines of their own.
         self.err_line_block = None;
@@ -512,7 +543,7 @@ impl FnGen<'_> {
     }
 
     /// Add `n` to the lock count of an array's descriptor.
-    fn add_lock(&mut self, info: ArrayInfo, n: i64) {
+    pub(super) fn add_lock(&mut self, info: ArrayInfo, n: i64) {
         let locks = self.load(types::I64, info.lock());
         let v = self.b.ins().iadd_imm_s(locks, n);
         self.store(v, info.lock());

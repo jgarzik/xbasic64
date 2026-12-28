@@ -2956,7 +2956,9 @@ impl Analyzer {
             self.check_array_use(&arr, want.unwrap_or(1), scope, line);
         }
         let got = self.symbols.lookup_array(scope, &arr).map(|a| a.rank);
-        if DataType::from_suffix(&arr) != DataType::from_suffix(pname) {
+        let actual_ty = self.array_elem_type_ref(scope, &arr);
+        let param_ty = self.array_elem_type_ref(&Scope::Proc(proc.to_string()), pname);
+        if !same_type_ref(&actual_ty, &param_ty) {
             self.error(
                 line,
                 format!(
@@ -2984,6 +2986,14 @@ impl Analyzer {
                     want
                 ),
             );
+        }
+    }
+
+    /// Element type of an array (its `AS` type if declared, else its suffix).
+    fn array_elem_type_ref(&self, scope: &Scope, name: &str) -> TypeRef {
+        match self.symbols.typed_var(scope, name) {
+            Some(t) => t.clone(),
+            None => suffix_type(name),
         }
     }
 
@@ -3541,6 +3551,15 @@ fn suffix_type(name: &str) -> TypeRef {
         DataType::Double => TypeRef::Double,
         // Width 0: a plain string, as `TypeRef::FixedString` documents.
         DataType::String => TypeRef::FixedString(0),
+    }
+}
+
+/// Whether two array element types match exactly (records case-insensitively,
+/// fixed-length strings by exact width).
+fn same_type_ref(a: &TypeRef, b: &TypeRef) -> bool {
+    match (a, b) {
+        (TypeRef::Record(x), TypeRef::Record(y)) => x.eq_ignore_ascii_case(y),
+        _ => a == b,
     }
 }
 

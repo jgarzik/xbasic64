@@ -46,23 +46,64 @@ enum Field {
     Str(usize),
 }
 
-/// The statement running.
+/// Maximum nesting depth of PRINT USING (e.g. an item calling a FUNCTION
+/// that runs its own PRINT USING).
+const MAX_USING_DEPTH: usize = 32;
+
+/// One active PRINT USING statement.
+#[derive(Clone, Copy)]
 struct Using {
     /// Where the output goes.
     file: i64,
-    fmt: Str,
+    /// Owned heap copy of the format bytes (null when empty).
+    fmt: *mut u8,
+    len: usize,
     /// How far through the format.
     pos: usize,
     /// A field was taken since the format began.
     found: bool,
 }
 
-static USING: State<Using> = State::new(Using {
-    file: 0,
-    fmt: Str::EMPTY,
-    pos: 0,
-    found: false,
+impl Using {
+    const EMPTY: Self = Self {
+        file: 0,
+        fmt: core::ptr::null_mut(),
+        len: 0,
+        pos: 0,
+        found: false,
+    };
+}
+
+struct UsingStack {
+    frames: [Using; MAX_USING_DEPTH],
+    depth: usize,
+}
+
+static USING: State<UsingStack> = State::new(UsingStack {
+    frames: [Using::EMPTY; MAX_USING_DEPTH],
+    depth: 0,
 });
+
+fn active_frame() -> Option<&'static mut Using> {
+    let s = unsafe { USING.get() };
+    if s.depth == 0 {
+        None
+    } else {
+        Some(&mut s.frames[s.depth - 1])
+    }
+}
+
+fn pop_frame() {
+    let s = unsafe { USING.get() };
+    if s.depth > 0 {
+        s.depth -= 1;
+        let frame = &mut s.frames[s.depth];
+        if !frame.fmt.is_null() {
+            unsafe { sys::free(frame.fmt.cast()) };
+        }
+        *frame = Using::EMPTY;
+    }
+}
 
 /// What the format holds at `i`: a field and the position after it, or
 /// None when the character there is text.
@@ -170,8 +211,15 @@ fn field_at(f: &[u8], i: usize) -> Option<(Field, usize)> {
 /// character literal, and anything that is not a field is printed as it
 /// is. None when there is no field to take.
 fn next(stop: bool) -> Option<Field> {
-    let u = unsafe { USING.get() };
-    let (file, fmt) = (u.file, unsafe { u.fmt.bytes() });
+    let u = active_frame()?;
+    let file = u.file;
+    let fmt = unsafe {
+        if u.len == 0 || u.fmt.is_null() {
+            &[]
+        } else {
+            core::slice::from_raw_parts(u.fmt, u.len)
+        }
+    };
     let mut i = u.pos;
     let result = loop {
         if i >= fmt.len() {
@@ -343,31 +391,53 @@ fn render_str(s: &[u8], width: usize, out: &mut [u8]) -> usize {
     o.len
 }
 
-/// The layout buffer.
-static OUT: State<[u8; 2048]> = State::new([0; 2048]);
-
-/// Write to the statement's file.
+/// Write to the active statement's file.
 fn emit(bytes: &[u8]) {
-    let file = unsafe { USING.get() }.file;
-    unsafe { _rt_file_print_string(file, bytes.as_ptr(), bytes.len() as i64) };
+    if let Some(u) = active_frame() {
+        unsafe { _rt_file_print_string(u.file, bytes.as_ptr(), bytes.len() as i64) };
+    }
 }
 
 export! {
     /// Begin a PRINT USING statement on file `file` (0 = the console).
+    /// Copies `fmt` onto the heap and pushes a frame so nested PRINT USING
+    /// calls or format-variable mutations in item expressions stay safe.
     fn _rt_using_start(file: i64, fmt: *const u8, len: i64) {
-        let u = unsafe { USING.get() };
-        u.file = file;
-        u.fmt = Str { ptr: fmt, len: len as usize };
-        u.pos = 0;
-        u.found = false;
+        let s = unsafe { USING.get() };
+        if s.depth >= MAX_USING_DEPTH {
+            raise(&error::_err_memory[..], 0);
+            return;
+        }
+        let n = len.max(0) as usize;
+        let copy = if n == 0 {
+            core::ptr::null_mut()
+        } else {
+            let p = unsafe { sys::malloc(n) } as *mut u8;
+            if p.is_null() {
+                raise(&error::_err_memory[..], 0);
+                return;
+            }
+            if !fmt.is_null() {
+                unsafe { core::ptr::copy_nonoverlapping(fmt, p, n) };
+            }
+            p
+        };
+        s.frames[s.depth] = Using {
+            file,
+            fmt: copy,
+            len: n,
+            pos: 0,
+            found: false,
+        };
+        s.depth += 1;
     }
 
     /// PRINT USING of a number.
     fn _rt_using_num(x: f64) {
         match next(false) {
             Some(Field::Num(w, d, f)) => {
-                let out = unsafe { OUT.get() };
-                let n = render_num(w, d, f, x, out);
+                let mut out = [0u8; 2048];
+                let n = render_num(w, d, f, x, &mut out);
                 emit(out.get(..n).unwrap_or(&[]));
             }
             Some(Field::Str(_)) => raise(&error::_err_typemismatch[..], 0),
@@ -381,8 +451,8 @@ export! {
             Some(Field::Str(0)) => emit(unsafe { Str { ptr: p, len: len as usize }.bytes() }),
             Some(Field::Str(w)) => {
                 let s = unsafe { Str { ptr: p, len: len as usize }.bytes() };
-                let out = unsafe { OUT.get() };
-                let n = render_str(s, w, out);
+                let mut out = [0u8; 2048];
+                let n = render_str(s, w, &mut out);
                 emit(out.get(..n).unwrap_or(&[]));
             }
             Some(Field::Num(..)) => raise(&error::_err_typemismatch[..], 0),
@@ -391,9 +461,16 @@ export! {
     }
 
     /// Finish a PRINT USING statement: the text after the last field used,
-    /// up to the next one.
+    /// up to the next one, then pop and free the frame.
     fn _rt_using_end() {
         next(true);
+        pop_frame();
+    }
+
+    /// Abandon an active PRINT USING frame on a trapped error without
+    /// printing any remaining literal text.
+    fn _rt_using_abort() {
+        pop_frame();
     }
 }
 
@@ -519,5 +596,28 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("a#b  1 ca#b  2 c{nl}hell|x|abc|")
         );
+    }
+
+    #[test]
+    fn nested_and_aborted_frames_isolate_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested.txt");
+        let name = path.to_str().unwrap();
+        unsafe { crate::file::_rt_file_open(name.as_ptr(), name.len() as i64, 1, 7) };
+        let outer = "A=## B=##.";
+        let inner = "[&]";
+        unsafe { _rt_using_start(7, outer.as_ptr(), outer.len() as i64) };
+        unsafe { _rt_using_num(1.0) };
+        // Nested frame, aborted mid-flight: outer frame must resume intact.
+        unsafe { _rt_using_start(7, inner.as_ptr(), inner.len() as i64) };
+        unsafe { _rt_using_abort() };
+        // Nested frame run to completion.
+        unsafe { _rt_using_start(7, inner.as_ptr(), inner.len() as i64) };
+        unsafe { _rt_using_str(b"ok".as_ptr(), 2) };
+        unsafe { _rt_using_end() };
+        unsafe { _rt_using_num(2.0) };
+        unsafe { _rt_using_end() };
+        unsafe { crate::file::_rt_file_close(7) };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A= 1[ok] B= 2.");
     }
 }

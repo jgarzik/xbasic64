@@ -233,6 +233,17 @@ struct VarInfo {
     data_type: DataType,
 }
 
+/// Cold cleanup block emitted by `trap_exit` to release statement-scoped
+/// resources before jumping to the statement's error exit.
+struct Cleanup {
+    block: Block,
+    exit: Block,
+    temps: Vec<Value>,
+    slots: Vec<Loc>,
+    locks: Vec<ArrayInfo>,
+    using_depth: usize,
+}
+
 /// An array's descriptor and its rank.
 #[derive(Clone, Copy, Debug)]
 struct ArrayInfo {
@@ -914,6 +925,12 @@ struct FnGen<'a> {
     /// for by-reference arguments, a SELECT's string selector -- freed by
     /// whoever pushed them, and on the way to its fault block.
     str_slots: Vec<Loc>,
+    /// Arrays currently locked by in-progress call argument evaluation, so
+    /// a trapped error before the call unlocks them cleanly.
+    locked_arrays: Vec<ArrayInfo>,
+    /// Active PRINT USING frames started in this statement (0 or 1), popped
+    /// on trapped error so nested or retried PRINT USING never leaks frames.
+    using_depth: usize,
     /// Whether this statement calls a user FUNCTION, which could free a
     /// string value already loaded: string loads are then copies.
     copy_loads: bool,
@@ -946,9 +963,9 @@ struct FnGen<'a> {
     cur_stmt: Option<(usize, Block, Block)>,
     /// Fault blocks wanted so far: (fault, start, next).
     faults: HashMap<usize, (Block, Block, Block)>,
-    /// Cold blocks that free what a check site had live, then go on to its
-    /// error exit: (block, exit, temporaries, string slots).
-    cleanups: Vec<(Block, Block, Vec<Value>, Vec<Loc>)>,
+    /// Cold blocks that release what a check site had live, then go on to
+    /// its error exit.
+    cleanups: Vec<Cleanup>,
     /// Where this function goes to be left on the way to a RESUME label.
     unwind_block: Option<Block>,
     /// The handler's return, taking the code it returns.
@@ -992,6 +1009,8 @@ impl<'a> FnGen<'a> {
             zeroed_slots: Vec::new(),
             temps: Vec::new(),
             str_slots: Vec::new(),
+            locked_arrays: Vec::new(),
+            using_depth: 0,
             copy_loads: false,
             ssa: HashMap::new(),
             ssa_enabled: false,

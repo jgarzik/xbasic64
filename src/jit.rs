@@ -240,6 +240,7 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_timer", rt::math::_rt_timer as *const u8),
         ("_rt_ucase", rt::string::_rt_ucase as *const u8),
         ("_rt_unlock", rt::file::_rt_unlock as *const u8),
+        ("_rt_using_abort", rt::using::_rt_using_abort as *const u8),
         ("_rt_using_end", rt::using::_rt_using_end as *const u8),
         ("_rt_using_num", rt::using::_rt_using_num as *const u8),
         ("_rt_using_start", rt::using::_rt_using_start as *const u8),

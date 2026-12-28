@@ -675,3 +675,34 @@ fn test_print_using_negative_currency() {
     );
     assert_eq!(lines[2], "$12.50");
 }
+
+/// Nested PRINT USING inside a FUNCTION called as an item — and mutating the
+/// outer format variable — must neither clobber nor free the outer format.
+/// Trapped errors mid-PRINT USING must also unwind cleanly.
+#[test]
+fn test_print_using_nested_function_and_trapped_error() {
+    let out = compile_and_run(
+        r###"
+ON ERROR GOTO H
+DIM SHARED F$
+F$ = "A=## B=##."
+PRINT USING F$; Inner(7); Inner(9)
+PRINT USING "X=##"; 1 / 0
+PRINT USING "OK=##"; 42
+END
+H:
+PRINT "ERR"; ERR
+RESUME NEXT
+FUNCTION Inner(N)
+    DIM T$
+    T$ = "[&" + "]"
+    PRINT USING T$; "in";
+    F$ = "MUTATED"
+    Inner = N
+END FUNCTION
+"###,
+    )
+    .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines, vec!["[in]A= 7[in] B= 9.", "ERR 11 ", "OK=42"]);
+}

@@ -983,3 +983,60 @@ fn test_reachable_typed_scalars() {
         assert_eq!(&crate::common::lines(&out), want, "{src}");
     }
 }
+
+/// LSET/RSET on an unassigned fixed-length string must allocate its own buffer
+/// rather than overwriting the shared global `_fixed_nuls`.
+#[test]
+fn test_lset_rset_on_unassigned_fixed_string_does_not_corrupt_others() {
+    let out = compile_and_run(
+        "DIM A$ AS STRING * 5\n\
+         DIM B$ AS STRING * 5\n\
+         LSET A$ = \"HELLO\"\n\
+         PRINT A$; \"|\"; ASC(B$)\n\
+         DIM C$ AS STRING * 5\n\
+         RSET C$ = \"XY\"\n\
+         PRINT C$; \"|\"; ASC(B$)\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["HELLO| 0", "XY| 0"]);
+}
+
+/// Passing an array declared with `AS T` to a procedure expecting a different
+/// `AS` element type (scalar or TYPE) must be rejected by sema.
+#[test]
+fn test_array_argument_checks_declared_as_type() {
+    for src in [
+        "DIM A(5) AS INTEGER\nCALL P(A())\nSUB P(X() AS DOUBLE)\nEND SUB\n",
+        "TYPE T1\nX AS INTEGER\nEND TYPE\nTYPE T2\nX AS DOUBLE\nEND TYPE\n\
+         DIM A(5) AS T1\nCALL P(A())\nSUB P(X() AS T2)\nEND SUB\n",
+        "TYPE T1\nX AS INTEGER\nEND TYPE\n\
+         DIM A(5) AS T1\nCALL P(A())\nSUB P(X() AS DOUBLE)\nEND SUB\n",
+    ] {
+        let err = crate::common::compile_only(src).expect_err(src);
+        assert!(err.is_clean_rejection(), "{src}: {}", err.stderr);
+        assert!(err.contains("wrong type"), "{src}: {}", err.stderr);
+    }
+}
+
+/// Using an array of records textually before its `DIM` (reached via GOTO)
+/// must know the record element stride without panicking in codegen.
+#[test]
+fn test_record_array_used_before_textual_dim() {
+    let out = compile_and_run(
+        "TYPE Rec\n\
+             X AS LONG\n\
+             Y AS LONG\n\
+         END TYPE\n\
+         GOTO Make\n\
+         UseIt:\n\
+         PRINT R(1).X; R(1).Y\n\
+         END\n\
+         Make:\n\
+         DIM R(3) AS Rec\n\
+         R(1).X = 42\n\
+         R(1).Y = 99\n\
+         GOTO UseIt\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "42  99");
+}

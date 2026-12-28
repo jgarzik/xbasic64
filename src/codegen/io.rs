@@ -61,6 +61,7 @@ impl FnGen<'_> {
                 // The format is read at run time, as the statement runs.
                 let (fp, fl) = self.gen_expr(fmt).str();
                 self.call_rt("_rt_using_start", &[sink, fp, fl]);
+                self.using_depth += 1;
                 for item in items {
                     let PrintItem::Expr(value) = item else {
                         continue;
@@ -73,6 +74,7 @@ impl FnGen<'_> {
                         self.call_rt("_rt_using_num", &[x]);
                     }
                 }
+                self.using_depth -= 1;
                 self.call_rt("_rt_using_end", &[]);
                 if *newline {
                     self.call_rt("_rt_file_print_newline", &[sink]);
@@ -268,15 +270,13 @@ impl FnGen<'_> {
                 value,
                 right,
             } => {
-                // LSET writes *through* the field's existing pointer. When
-                // the statement calls a FUNCTION, a load would be a copy --
-                // see `guard_load` -- so the target is read from its slot.
+                // LSET/RSET write *through* the target's existing buffer.
+                // Always go through `in_place_str` so an unassigned
+                // fixed-length string gets its own buffer first instead of
+                // overwriting the shared `_fixed_nuls`.
+                let subs = self.target_subs(target);
                 let (sp, sl) = self.gen_expr(value).str();
-                let (dp, dl) = if self.copy_loads {
-                    self.in_place_str(target, None)
-                } else {
-                    self.gen_expr(&Self::lvalue_expr(target)).str()
-                };
+                let (dp, dl) = self.in_place_str(target, subs.as_deref());
                 let f = if *right { "_rt_rset" } else { "_rt_lset" };
                 self.call_rt(f, &[dp, dl, sp, sl]);
             }

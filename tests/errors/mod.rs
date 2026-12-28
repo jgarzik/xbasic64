@@ -3227,3 +3227,81 @@ fn test_resume_to_a_label_inside_a_loop() {
     .unwrap();
     assert_eq!(out.trim(), "15  1  6");
 }
+
+/// A trapped error during procedure prologue parameter coercion (e.g., BYVAL
+/// INTEGER overflow) unwinds to the procedure epilogue without corrupting
+/// `_gosub_sp` from an uninitialized stack slot.
+#[test]
+fn test_prologue_overflow_preserves_gosub_stack() {
+    let out = compile_and_run(
+        "ON ERROR GOTO H\n\
+         GOSUB DoWork\n\
+         PRINT \"back\"; E\n\
+         END\n\
+         DoWork:\n\
+         CALL TakesInt(100000)\n\
+         RETURN\n\
+         H:\n\
+         E = ERR\n\
+         RESUME NEXT\n\
+         SUB TakesInt(BYVAL X AS INTEGER)\n\
+         PRINT X\n\
+         END SUB\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "back 6");
+}
+
+/// An array whose element is passed by reference must be locked as soon as its
+/// address is computed, before later arguments are evaluated (so a FUNCTION in
+/// a later argument cannot ERASE/REDIM it out from under the pointer), and
+/// unlocked if a later argument raises a trapped error.
+#[test]
+fn test_byref_array_arg_locked_during_later_arg_eval() {
+    let out = compile_and_run(
+        "ON ERROR GOTO H\n\
+         DIM SHARED A(5)\n\
+         A(2) = 99\n\
+         CALL Pair(A(2), Killer())\n\
+         PRINT \"after1\"; A(2); E\n\
+         CALL Pair(A(2), Boom())\n\
+         ERASE A\n\
+         PRINT \"erased\"\n\
+         END\n\
+         H:\n\
+         E = ERR\n\
+         RESUME NEXT\n\
+         FUNCTION Killer()\n\
+         ERASE A\n\
+         Killer = 1\n\
+         END FUNCTION\n\
+         FUNCTION Boom()\n\
+         Boom = 1 / 0\n\
+         END FUNCTION\n\
+         SUB Pair(X, Y)\n\
+         X = X + Y\n\
+         END SUB\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["after1 100  10", "erased"]);
+}
+
+/// A string FUNCTION whose return variable was bound by FIELD must not cause
+/// the caller to free() an interior pointer into the random-file record buffer.
+#[test]
+fn test_function_returning_field_bound_string() {
+    let out = compile_and_run(
+        "OPEN \"f_ret.dat\" FOR RANDOM AS #1 LEN = 16\n\
+         S$ = ReadField$()\n\
+         S$ = \"ok\"\n\
+         PRINT \"[\"; ReadField$(); \"|\"; S$; \"]\"\n\
+         CLOSE #1\n\
+         END\n\
+         FUNCTION ReadField$()\n\
+         FIELD #1, 4 AS Skip$, 4 AS ReadField$\n\
+         LSET ReadField$ = \"ABCD\"\n\
+         END FUNCTION\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "[ABCD|ok]");
+}
