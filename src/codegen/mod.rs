@@ -681,7 +681,8 @@ impl CodeGen {
         }
 
         if self.has_clear {
-            let clear_sig = Signature::new(self.call_conv);
+            let mut clear_sig = Signature::new(self.call_conv);
+            clear_sig.params.push(AbiParam::new(types::I64));
             let id = self
                 .module
                 .declare_function("_clear_module_state", Linkage::Local, &clear_sig)
@@ -989,8 +990,8 @@ struct FnGen<'a> {
     gosub_first: usize,
     gosub_blocks: Vec<Block>,
     gosub_next: usize,
-    /// Enclosing loops, innermost last: (is FOR, exit block).
-    loop_stack: Vec<(bool, Block)>,
+    /// Enclosing loops, innermost last: (loop kind, exit block).
+    loop_stack: Vec<(LoopKind, Block)>,
     /// A procedure's epilogue, which EXIT SUB and an unwind go to.
     exit_block: Option<Block>,
 

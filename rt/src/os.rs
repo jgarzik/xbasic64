@@ -268,7 +268,14 @@ export! {
             return;
         }
         if secs == 0 {
-            unsafe { sys::fgetc(sys::stdin()) };
+            // Consume through newline (or EOF) so the pause does not leave a
+            // partial line or trailing newline for a subsequent INPUT.
+            loop {
+                let c = unsafe { sys::fgetc(sys::stdin()) };
+                if c < 0 || c == i32::from(b'\n') {
+                    break;
+                }
+            }
         } else {
             sys::sleep_secs(secs);
         }

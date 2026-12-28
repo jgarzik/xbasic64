@@ -706,3 +706,24 @@ END FUNCTION
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines, vec!["[in]A= 7[in] B= 9.", "ERR 11 ", "OK=42"]);
 }
+
+/// Review finding #8: nested `PRINT USING` calls must grow dynamically on the
+/// heap rather than hitting a fixed 32-frame limit.
+#[test]
+fn test_print_using_deep_nesting_past_32() {
+    let out = compile_and_run(
+        r###"
+PRINT USING "##"; F(45)
+END
+FUNCTION F(N)
+    IF N > 0 THEN PRINT USING "##"; F(N - 1);
+    F = N
+END FUNCTION
+"###,
+    )
+    .unwrap();
+    assert!(
+        out.contains(" 0 1 2") && out.trim().ends_with("4445"),
+        "got: {out:?}"
+    );
+}

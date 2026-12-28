@@ -46,12 +46,7 @@ enum Field {
     Str(usize),
 }
 
-/// Maximum nesting depth of PRINT USING (e.g. an item calling a FUNCTION
-/// that runs its own PRINT USING).
-const MAX_USING_DEPTH: usize = 32;
-
-/// One active PRINT USING statement.
-#[derive(Clone, Copy)]
+/// One active PRINT USING statement on the heap-allocated frame stack.
 struct Using {
     /// Where the output goes.
     file: i64,
@@ -62,46 +57,32 @@ struct Using {
     pos: usize,
     /// A field was taken since the format began.
     found: bool,
+    /// Enclosing PRINT USING frame, if any.
+    prev: *mut Using,
 }
 
-impl Using {
-    const EMPTY: Self = Self {
-        file: 0,
-        fmt: core::ptr::null_mut(),
-        len: 0,
-        pos: 0,
-        found: false,
-    };
-}
-
-struct UsingStack {
-    frames: [Using; MAX_USING_DEPTH],
-    depth: usize,
-}
-
-static USING: State<UsingStack> = State::new(UsingStack {
-    frames: [Using::EMPTY; MAX_USING_DEPTH],
-    depth: 0,
-});
+static USING: State<*mut Using> = State::new(core::ptr::null_mut());
 
 fn active_frame() -> Option<&'static mut Using> {
-    let s = unsafe { USING.get() };
-    if s.depth == 0 {
+    let head = unsafe { *USING.get() };
+    if head.is_null() {
         None
     } else {
-        Some(&mut s.frames[s.depth - 1])
+        Some(unsafe { &mut *head })
     }
 }
 
 fn pop_frame() {
-    let s = unsafe { USING.get() };
-    if s.depth > 0 {
-        s.depth -= 1;
-        let frame = &mut s.frames[s.depth];
-        if !frame.fmt.is_null() {
-            unsafe { sys::free(frame.fmt.cast()) };
+    let slot = unsafe { USING.get() };
+    let head = *slot;
+    if !head.is_null() {
+        unsafe {
+            *slot = (*head).prev;
+            if !(*head).fmt.is_null() {
+                sys::free((*head).fmt.cast());
+            }
+            sys::free(head.cast());
         }
-        *frame = Using::EMPTY;
     }
 }
 
@@ -403,8 +384,8 @@ export! {
     /// Copies `fmt` onto the heap and pushes a frame so nested PRINT USING
     /// calls or format-variable mutations in item expressions stay safe.
     fn _rt_using_start(file: i64, fmt: *const u8, len: i64) {
-        let s = unsafe { USING.get() };
-        if s.depth >= MAX_USING_DEPTH {
+        let frame = unsafe { sys::malloc(core::mem::size_of::<Using>()) }.cast::<Using>();
+        if frame.is_null() {
             raise(&error::_err_memory[..], 0);
             return;
         }
@@ -414,6 +395,7 @@ export! {
         } else {
             let p = unsafe { sys::malloc(n) } as *mut u8;
             if p.is_null() {
+                unsafe { sys::free(frame.cast()) };
                 raise(&error::_err_memory[..], 0);
                 return;
             }
@@ -422,14 +404,18 @@ export! {
             }
             p
         };
-        s.frames[s.depth] = Using {
-            file,
-            fmt: copy,
-            len: n,
-            pos: 0,
-            found: false,
-        };
-        s.depth += 1;
+        let slot = unsafe { USING.get() };
+        unsafe {
+            frame.write(Using {
+                file,
+                fmt: copy,
+                len: n,
+                pos: 0,
+                found: false,
+                prev: *slot,
+            });
+            *slot = frame;
+        }
     }
 
     /// PRINT USING of a number.

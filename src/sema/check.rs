@@ -225,7 +225,7 @@ impl Analyzer {
                     self.check_expr(s, scope, line);
                     self.require_numeric(s, scope, line, "a FOR step");
                 }
-                self.loops.push(true);
+                self.loops.push(LoopKind::For);
                 self.check(body, scope);
                 self.loops.pop();
             }
@@ -233,7 +233,7 @@ impl Analyzer {
                 self.check_expr(condition, scope, line);
                 self.reject_record_value(condition, scope, line);
                 self.require_numeric(condition, scope, line, "a WHILE condition");
-                self.loops.push(false);
+                self.loops.push(LoopKind::While);
                 self.check(body, scope);
                 self.loops.pop();
             }
@@ -245,7 +245,7 @@ impl Analyzer {
                     self.reject_record_value(c, scope, line);
                     self.require_numeric(c, scope, line, "a DO/LOOP condition");
                 }
-                self.loops.push(false);
+                self.loops.push(LoopKind::Do);
                 self.check(body, scope);
                 self.loops.pop();
             }
@@ -328,10 +328,22 @@ impl Analyzer {
                 self.in_proc = was_in_proc;
                 self.loops = saved_loops;
             }
-            StmtKind::ExitLoop { is_for } => {
-                if !self.loops.iter().any(|f| f == is_for) {
-                    let what = if *is_for { "FOR" } else { "DO or WHILE" };
-                    self.error(line, format!("EXIT outside of a {} loop", what));
+            StmtKind::ExitLoop(kind) => {
+                let ok = match kind {
+                    LoopKind::For => self.loops.contains(&LoopKind::For),
+                    LoopKind::Do => self
+                        .loops
+                        .iter()
+                        .any(|k| matches!(k, LoopKind::Do | LoopKind::While)),
+                    LoopKind::While => self.loops.contains(&LoopKind::While),
+                };
+                if !ok {
+                    let msg = match kind {
+                        LoopKind::For => "EXIT outside of a FOR loop",
+                        LoopKind::Do => "EXIT outside of a DO or WHILE loop",
+                        LoopKind::While => "EXIT WHILE outside of a WHILE loop",
+                    };
+                    self.error(line, msg);
                 }
             }
             StmtKind::ExitProc => {
@@ -405,9 +417,26 @@ impl Analyzer {
                     self.require_numeric(&f.width, scope, line, "a FIELD width");
                     self.check_lvalue(&f.target, scope, line);
                     self.reject_const_lvalue(&f.target, line, "FIELD");
-                    // A field names a slice of the record buffer, so only a
-                    // string variable can hold one.
-                    if self.expr_is_string(&lvalue_as_expr(&f.target), scope) == Some(false) {
+                    // A field names a variable-length slice of the record
+                    // buffer, so reject non-strings, fixed-length strings
+                    // (`AS STRING * n`), and TYPE record fields.
+                    let declared = if f.target.indices.is_some() {
+                        self.symbols.typed_array(scope, &f.target.name)
+                    } else {
+                        self.symbols.typed_var(scope, &f.target.name)
+                    };
+                    if !f.target.fields.is_empty()
+                        || matches!(declared, Some(TypeRef::FixedString(1..)))
+                    {
+                        self.error(
+                            line,
+                            format!(
+                                "FIELD target '{}' must be a variable-length string, not a fixed-length string",
+                                f.target.name
+                            ),
+                        );
+                    } else if self.expr_is_string(&lvalue_as_expr(&f.target), scope) == Some(false)
+                    {
                         self.error(
                             line,
                             format!("FIELD target '{}' must be a string variable", f.target.name),

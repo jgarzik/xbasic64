@@ -3364,3 +3364,27 @@ fn test_sema_rejects_type_errors_that_formerly_panicked_codegen() {
         );
     }
 }
+
+/// Review finding #2: `FIELD` binds a variable-length string window into the
+/// record buffer; fixed-length strings (`AS STRING * n`) and `TYPE` fields
+/// must be rejected cleanly so GET/PUT cannot read/write past the window.
+#[test]
+fn test_field_rejects_fixed_length_strings() {
+    let cases = [
+        "DIM S AS STRING * 10\nOPEN \"x.dat\" FOR RANDOM AS #1 LEN = 8\nFIELD #1, 4 AS S\n",
+        "TYPE R\n  F AS STRING * 10\nEND TYPE\nDIM X AS R\nOPEN \"x.dat\" FOR RANDOM AS #1 LEN = 8\nFIELD #1, 4 AS X.F\n",
+    ];
+    for src in cases {
+        let err = compile_only(src).unwrap_err();
+        assert!(
+            err.is_clean_rejection(),
+            "expected clean rejection:\n{src}\nstderr: {}",
+            err.stderr
+        );
+        assert!(
+            err.contains("variable-length"),
+            "expected variable-length diagnostic, got: {}",
+            err.stderr
+        );
+    }
+}

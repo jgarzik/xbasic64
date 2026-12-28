@@ -84,7 +84,7 @@ impl FnGen<'_> {
 
     /// Where this function goes to be left on the way to a RESUME label.
     fn unwind(&mut self) -> Block {
-        if self.kind == FnKind::Proc {
+        if matches!(self.kind, FnKind::Proc | FnKind::Clear) {
             return self.exit_block.expect("a procedure has an exit");
         }
         match self.unwind_block {

@@ -12,6 +12,14 @@ pub struct Program {
     pub statements: Vec<Stmt>,
 }
 
+/// Which loop construct an `EXIT` statement leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopKind {
+    For,
+    Do,
+    While,
+}
+
 /// A statement together with the source line it started on.
 ///
 /// The line is recorded once, at the statement level: BASIC is line-oriented,
@@ -166,10 +174,8 @@ pub enum StmtKind {
         name: String,
         value: Expr,
     },
-    /// `EXIT FOR` / `EXIT DO` -- leave the innermost matching loop.
-    ExitLoop {
-        is_for: bool,
-    },
+    /// `EXIT FOR` / `EXIT DO` / `EXIT WHILE` -- leave the innermost matching loop.
+    ExitLoop(LoopKind),
     /// `EXIT SUB` / `EXIT FUNCTION` -- return from the current procedure.
     ExitProc,
     /// `OPTION BASE 0|1` -- lowest subscript for arrays declared after it.

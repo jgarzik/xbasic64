@@ -527,7 +527,13 @@ mod unix {
         if unsafe { rename(old, new) } == 0 {
             Ok(())
         } else {
-            Err(unsafe { open_failure(old) })
+            let why = unsafe { open_failure(old) };
+            // If `old` exists, ENOENT came from a missing directory in `new`.
+            if why == OpenFailure::NotFound && unsafe { access(old, 0) } == 0 {
+                Err(OpenFailure::PathNotFound)
+            } else {
+                Err(why)
+            }
         }
     }
 

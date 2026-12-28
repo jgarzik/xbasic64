@@ -1091,22 +1091,29 @@ export! {
                 raise(&error::_err_access[..], line);
                 return;
             }
-            t.recnum[i] = r;
+            let mut ok = true;
             if nbytes > 0 && !src.is_null() {
-                unsafe { sys::fwrite(src.cast(), 1, nbytes, f) };
+                ok = unsafe { sys::fwrite(src.cast(), 1, nbytes, f) } == nbytes;
             }
             // Pad remainder of the fixed-length record with zero bytes.
             let pad = (reclen as usize).saturating_sub(nbytes);
-            if pad > 0 {
+            if ok && pad > 0 {
                 let zeros = [0u8; 64];
                 let mut left = pad;
                 while left > 0 {
                     let chunk = left.min(zeros.len());
-                    unsafe { sys::fwrite(zeros.as_ptr().cast(), 1, chunk, f) };
+                    if unsafe { sys::fwrite(zeros.as_ptr().cast(), 1, chunk, f) } != chunk {
+                        ok = false;
+                        break;
+                    }
                     left -= chunk;
                 }
             }
-            unsafe { sys::fflush(f) };
+            if !ok || unsafe { sys::fflush(f) } != 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            t.recnum[i] = r;
         } else {
             if rec > 0 {
                 if unsafe { sys::seek(f, rec - 1, sys::SEEK_SET) } < 0 {
@@ -1116,10 +1123,13 @@ export! {
             } else {
                 let _ = unsafe { sys::seek(f, 0, sys::SEEK_CUR) };
             }
+            let mut ok = true;
             if nbytes > 0 && !src.is_null() {
-                unsafe { sys::fwrite(src.cast(), 1, nbytes, f) };
+                ok = unsafe { sys::fwrite(src.cast(), 1, nbytes, f) } == nbytes;
             }
-            unsafe { sys::fflush(f) };
+            if !ok || unsafe { sys::fflush(f) } != 0 {
+                raise(&error::_err_access[..], line);
+            }
         }
     }
 
@@ -1228,9 +1238,10 @@ export! {
     /// and a reader on another handle see it now.
     fn _rt_file_put(n: i64, rec: i64, line: i64) {
         if let Some((f, reclen, buf)) = random_prepare(n, rec, line) {
-            unsafe {
-                sys::fwrite(buf.cast(), 1, reclen, f);
-                sys::fflush(f);
+            let wrote = unsafe { sys::fwrite(buf.cast(), 1, reclen, f) };
+            let flushed = unsafe { sys::fflush(f) };
+            if wrote != reclen || flushed != 0 {
+                raise(&error::_err_access[..], line);
             }
         }
     }

@@ -31,6 +31,9 @@ struct AsTyped {
     module: NameSets,
     shared_all: NameSets,
     procs: HashMap<String, NameSets>,
+    /// Procedure-local untyped parameters/locals that shadow any module-level
+    /// `AS`-typed declaration of the same name.
+    proc_untyped: HashMap<String, NameSets>,
     proc_shared: HashMap<String, NameSets>,
     def_fns: HashSet<String>,
 }
@@ -43,6 +46,13 @@ impl AsTyped {
                 let up = p.to_uppercase();
                 if self.procs.get(&up).is_some_and(|s| s.contains(name, array)) {
                     return true;
+                }
+                if self
+                    .proc_untyped
+                    .get(&up)
+                    .is_some_and(|s| s.contains(name, array))
+                {
+                    return false;
                 }
                 let shares = self.def_fns.contains(&up)
                     || self.shared_all.contains(name, array)
@@ -75,6 +85,13 @@ fn collect_as_typed(stmts: &[Stmt]) -> AsTyped {
                                     .or_default()
                                     .insert(&d.name, is_arr),
                             }
+                        } else if let Scope::Proc(p) = scope
+                            && !*shared
+                        {
+                            out.proc_untyped
+                                .entry(p.to_uppercase())
+                                .or_default()
+                                .insert(&d.name, is_arr);
                         }
                     }
                 }
@@ -103,10 +120,18 @@ fn collect_as_typed(stmts: &[Stmt]) -> AsTyped {
                 }
                 StmtKind::Static(items) => {
                     if let Scope::Proc(p) = scope {
-                        let entry = out.procs.entry(p.to_uppercase()).or_default();
+                        let up = p.to_uppercase();
                         for item in items {
                             if item.ty.is_some() {
-                                entry.insert(&item.name, item.array);
+                                out.procs
+                                    .entry(up.clone())
+                                    .or_default()
+                                    .insert(&item.name, item.array);
+                            } else {
+                                out.proc_untyped
+                                    .entry(up.clone())
+                                    .or_default()
+                                    .insert(&item.name, item.array);
                             }
                         }
                     }
@@ -121,10 +146,13 @@ fn collect_as_typed(stmts: &[Stmt]) -> AsTyped {
                     if matches!(stmt.kind, StmtKind::Function { def_fn: true, .. }) {
                         out.def_fns.insert(up.clone());
                     }
-                    let entry = out.procs.entry(up.clone()).or_default();
+                    let typed_entry = out.procs.entry(up.clone()).or_default();
+                    let untyped_entry = out.proc_untyped.entry(up.clone()).or_default();
                     for p in params {
                         if p.ty.is_some() {
-                            entry.insert(&p.name, p.array);
+                            typed_entry.insert(&p.name, p.array);
+                        } else {
+                            untyped_entry.insert(&p.name, p.array);
                         }
                     }
                     walk(body, &Scope::Proc(up), out);
@@ -390,7 +418,7 @@ fn rewrite_names(
             | StmtKind::OnGoto { .. }
             | StmtKind::OnGosub { .. }
             | StmtKind::Call { .. }
-            | StmtKind::ExitLoop { .. }
+            | StmtKind::ExitLoop(_)
             | StmtKind::ExitProc
             | StmtKind::OptionBase(_)
             | StmtKind::TypeDef { .. }

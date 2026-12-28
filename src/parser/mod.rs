@@ -331,9 +331,11 @@ impl Parser {
         let Token::Ident(name) = self.peek() else {
             return false;
         };
+        let upper = name.to_uppercase();
         matches!(self.peek_at(1), Token::Colon)
             && self.at_line_start()
-            && !self.declared_procs.contains(&name.to_uppercase())
+            && !self.declared_procs.contains(&upper)
+            && !matches!(upper.as_str(), "CLEAR" | "SLEEP" | "SHELL")
     }
 
     /// True if the upcoming tokens close a SELECT CASE.

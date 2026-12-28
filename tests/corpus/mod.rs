@@ -294,3 +294,49 @@ fn test_external_corpus_lexer_forms() {
     let (out, _tmp) = compile_and_run_with_files(src, |_| Ok(())).unwrap();
     assert_eq!(lines(&out), vec!["6  5"]);
 }
+
+/// Review finding #1: `CLEAR` inside an `ON ERROR` handler while a running
+/// procedure holds an array element by reference must raise Duplicate
+/// definition rather than freeing the locked array out from under the callee.
+#[test]
+fn test_clear_refuses_while_array_locked() {
+    let run = crate::common::compile_and_run_raw(
+        r#"
+DIM A(3)
+ON ERROR GOTO H
+CALL S(A(1))
+REDIM A(5)
+PRINT "should not reach"
+END
+SUB S(P)
+    ERROR 5
+    P = 99
+END SUB
+H:
+CLEAR
+RESUME NEXT
+"#,
+        "",
+    )
+    .unwrap();
+    assert_eq!(run.exit_code, Some(1), "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains("Duplicate definition"),
+        "expected Duplicate definition, got stdout={:?} stderr={:?}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+/// Review finding #4: `CLEAR:`, `SLEEP:`, and `SHELL:` at line start (or after
+/// a line number) must execute as statements, not silently define labels.
+#[test]
+fn test_contextual_statements_before_colon_not_labels() {
+    let out = compile_and_run(
+        "10 X = 5\n\
+         20 CLEAR: PRINT \"X=\"; X\n\
+         SLEEP: PRINT \"after-sleep\"\n",
+    )
+    .unwrap();
+    assert_eq!(lines(&out), vec!["X= 0", "after-sleep"]);
+}

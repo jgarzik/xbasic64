@@ -1492,3 +1492,29 @@ fn test_for_float_step_overflow() {
     .unwrap();
     assert_eq!(out.trim(), "ERR 6");
 }
+
+/// Review finding #5: `EXIT WHILE` inside a nested `DO ... LOOP` must leave
+/// the enclosing `WHILE ... WEND` (not just the `DO`), and `EXIT WHILE` inside
+/// a bare `DO` with no enclosing `WHILE` must be rejected cleanly.
+#[test]
+fn test_exit_while_nested_in_do_and_outside_while() {
+    let out = compile_and_run(
+        r#"
+N = 0
+WHILE N < 5
+    DO
+        N = N + 1
+        EXIT WHILE
+    LOOP
+    PRINT "should not run"
+WEND
+PRINT "done"; N
+"#,
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["done 1"]);
+
+    let err = crate::common::compile_only("DO\n  EXIT WHILE\nLOOP\n").unwrap_err();
+    assert!(err.is_clean_rejection(), "{}", err.stderr);
+    assert!(err.contains("EXIT WHILE"), "{}", err.stderr);
+}

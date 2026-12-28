@@ -478,10 +478,25 @@ impl FnGen<'_> {
     ) {
         let expr = Self::lvalue_expr(target);
         if let Some(rec_ty) = self.record_type_of(&expr) {
+            // Stage small records on the stack and large ones on the heap so
+            // multi-megabyte TYPE records never overflow the thread stack.
+            const STACK_RECORD_LIMIT: usize = 4096;
             let size = self.cg.symbols.packed_size(&rec_ty);
-            let slot_bytes = (size as u32).next_multiple_of(8).max(8);
-            let buf = self.stack_slot(slot_bytes);
-            let buf_ptr = self.addr(Loc::Stack(buf, 0));
+            let buf_ptr = if size <= STACK_RECORD_LIMIT {
+                let slot_bytes = (size as u32).next_multiple_of(8).max(8);
+                let buf = self.stack_slot(slot_bytes);
+                self.addr(Loc::Stack(buf, 0))
+            } else {
+                let one = self.iconst(types::I64, 1);
+                let alloc_bytes = self.iconst(types::I64, size as i64);
+                let p = self.call("calloc", &[one, alloc_bytes])[0];
+                if self.cg.opts.checks {
+                    let null = self.b.ins().icmp_imm_s(IntCC::Equal, p, 0);
+                    self.raise_if(null, RtError::OutOfMemory);
+                }
+                self.temps.push(p);
+                p
+            };
             let len_v = self.iconst(types::I64, size as i64);
             let rec_ptr = self.record_addr(&expr).expect("sema checked record target");
             let rec_loc = Loc::Ptr(rec_ptr, 0);
@@ -642,7 +657,10 @@ impl FnGen<'_> {
             TypeRef::FixedString(w) => {
                 let p = self.b.ins().iadd_imm_s(buf_ptr, i64::from(*off));
                 let l = self.iconst(types::I64, *w as i64);
-                self.assign_str(dst, Val::Str(p, l));
+                // Explicitly duplicate out of the staging buffer so `assign_str`
+                // can never take ownership of `buf_ptr` when `*off == 0`.
+                let dup = self.call_rt("_rt_strdup", &[p, l]);
+                self.assign_str(dst, Val::Str(dup[0], dup[1]));
                 *off += *w as i32;
             }
             TypeRef::Record(name) => {

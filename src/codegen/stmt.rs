@@ -54,10 +54,47 @@ impl FnGen<'_> {
         self.after_terminator();
     }
 
-    /// Lower `_clear_module_state`: free every owned module string, record
-    /// string, and array allocation, and zero every module variable, record,
-    /// and array descriptor.
+    /// Lower `_clear_module_state(line)`: verify no module array is currently
+    /// locked by an active by-reference call, then free every owned module
+    /// string, record string, and array allocation, and zero every module
+    /// variable, record, and array descriptor.
     pub(super) fn gen_clear(&mut self) {
+        let entry = self.b.current_block().expect("clear entry block");
+        let line_param = self.b.block_params(entry)[0];
+        let exit = self.b.create_block();
+        self.exit_block = Some(exit);
+
+        let mut arrs: Vec<(String, ArrayInfo)> = self
+            .cg
+            .arrays
+            .iter()
+            .map(|(k, a)| (k.clone(), *a))
+            .collect();
+        arrs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Refuse CLEAR while any module array is held by reference (e.g. from
+        // an ON ERROR handler entered during a SUB/FUNCTION call) BEFORE
+        // freeing or zeroing any state.
+        if self.cg.opts.checks {
+            for (_, info) in &arrs {
+                let locks = self.load(types::I64, info.lock());
+                let locked = self.b.ins().icmp_imm_s(IntCC::NotEqual, locks, 0);
+                let fail = self.b.create_block();
+                let ok = self.b.create_block();
+                self.b.set_cold_block(fail);
+                self.brif(locked, fail, ok);
+                self.switch_sealed(fail);
+                let msg = self.rt_data_addr("_err_dupdef");
+                self.call("_rt_error", &[msg, line_param]);
+                if self.cg.traps {
+                    self.b.ins().jump(exit, &[]);
+                } else {
+                    self.b.ins().trap(TrapCode::unwrap_user(1));
+                }
+                self.switch_sealed(ok);
+            }
+        }
+
         let zero = self.iconst(types::I64, 0);
 
         // Plain module scalars and strings.
@@ -97,13 +134,6 @@ impl FnGen<'_> {
 
         // Module arrays: release element buffers (and strings inside them) and
         // clear descriptors so they return to undimensioned state.
-        let mut arrs: Vec<(String, ArrayInfo)> = self
-            .cg
-            .arrays
-            .iter()
-            .map(|(k, a)| (k.clone(), *a))
-            .collect();
-        arrs.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, info) in arrs {
             self.free_array_storage(&name, info.loc, info.ndims);
             let desc_words = (storage::descriptor_bytes(info.ndims) / 8) as i32;
@@ -119,6 +149,8 @@ impl FnGen<'_> {
             self.b.ins().store(MemFlagsData::trusted(), top, sp, 0);
         }
 
+        self.b.ins().jump(exit, &[]);
+        self.switch_sealed(exit);
         self.b.ins().return_(&[]);
         self.after_terminator();
     }
@@ -358,8 +390,7 @@ impl FnGen<'_> {
                 self.free_temps();
                 self.brif(c, body_b, exit);
                 self.switch_sealed(body_b);
-                // WHILE is a DO-family loop for EXIT DO purposes.
-                self.loop_stack.push((false, exit));
+                self.loop_stack.push((LoopKind::While, exit));
                 self.gen_body(body);
                 self.loop_stack.pop();
                 self.b.ins().jump(head, &[]);
@@ -390,7 +421,7 @@ impl FnGen<'_> {
                     }
                     self.switch_sealed(body_b);
                 }
-                self.loop_stack.push((false, exit));
+                self.loop_stack.push((LoopKind::Do, exit));
                 self.gen_body(body);
                 self.loop_stack.pop();
                 match condition {
@@ -619,12 +650,16 @@ impl FnGen<'_> {
                 }
             }
 
-            StmtKind::ExitLoop { is_for } => {
+            StmtKind::ExitLoop(kind) => {
                 let target = self
                     .loop_stack
                     .iter()
                     .rev()
-                    .find(|(f, _)| f == is_for)
+                    .find(|(k, _)| match kind {
+                        LoopKind::For => *k == LoopKind::For,
+                        LoopKind::Do => matches!(k, LoopKind::Do | LoopKind::While),
+                        LoopKind::While => *k == LoopKind::While,
+                    })
                     .map(|(_, b)| *b);
                 if let Some(b) = target {
                     self.jump(b);
@@ -658,12 +693,14 @@ impl FnGen<'_> {
                 for e in args {
                     let _ = self.gen_double(e);
                 }
+                let line = self.iconst(types::I64, i64::from(self.report_line()));
+                let id = self.cg.funcs["_clear_module_state"];
+                let fref = self.func_ref(id);
+                self.b.ins().call(fref, &[line]);
+                self.error_check();
                 self.call_rt("_rt_file_close_all", &[]);
                 let zero = self.iconst(types::I64, 0);
                 self.call_rt("_rt_restore", &[zero]);
-                let id = self.cg.funcs["_clear_module_state"];
-                let fref = self.func_ref(id);
-                self.b.ins().call(fref, &[]);
             }
 
             StmtKind::Randomize(seed) => {
@@ -983,7 +1020,7 @@ impl FnGen<'_> {
             }
         }
         self.switch_sealed(body_b);
-        self.loop_stack.push((true, exit));
+        self.loop_stack.push((LoopKind::For, exit));
         self.gen_body(body);
         self.loop_stack.pop();
 

@@ -1899,7 +1899,7 @@ supports QuickBASIC binary and direct-variable I/O:
 - `SEEK #n, pos` and `SEEK(n)` -- set/query the next 1-based record (`RANDOM`) or 1-based byte offset (`BINARY`/sequential)
 - `GET #n, [pos], var` and `PUT #n, [pos], var` -- direct little-endian packed serialization (`INTEGER`=2, `LONG`=4, `SINGLE`=4, `DOUBLE`=8, `STRING * n`=n, `TYPE`=packed sum of fields; variable-length strings read/write `LEN(s$)` bytes)
 - `LEN(var)` -- returns the packed byte size of numeric variables and `TYPE` records (usable in `OPEN ... LEN = LEN(rec)`)
-- `FIELD`, `LSET`, and `RSET` accept any string variable (`$`, `DEFSTR`, `AS STRING`, `AS STRING * n`)
+- `FIELD` accepts variable-length string variables (`$`, `DEFSTR`, `AS STRING`); `LSET` and `RSET` accept both variable-length and fixed-length (`AS STRING * n`) strings
 
 ```basic
 TYPE Rec

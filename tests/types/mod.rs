@@ -1127,3 +1127,32 @@ fn test_scalar_and_array_typed_namespaces_stay_separate() {
     .unwrap();
     assert_eq!(crate::common::lines(&out), vec!["[HI  ] 42", "7.5 [OK ]"]);
 }
+
+/// Review finding #3: under `DEFINT`, an untyped parameter in `DEF FN`, `SUB`,
+/// or `FUNCTION` shadows a module-level `AS DOUBLE` variable and must receive
+/// the `DEF*` default type rather than binding to the module variable.
+#[test]
+fn test_def_type_untyped_param_shadows_module_as_var() {
+    let out = compile_and_run(
+        r#"
+DEFINT A-Z
+DIM SHARED X AS DOUBLE
+X = 50
+DEF FNA(X) = X + 1
+PRINT FNA(3)
+K = 7
+CALL ShowParam(K)
+PRINT GetParam(9)
+PRINT X
+END
+SUB ShowParam(X)
+    PRINT X
+END SUB
+FUNCTION GetParam(X)
+    GetParam = X * 2
+END FUNCTION
+"#,
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["4", "7", "18", "50"]);
+}

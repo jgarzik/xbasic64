@@ -1394,3 +1394,116 @@ PRINT LEN(U1); U2.A; U2.B; U2.C; U2.D
         ]
     );
 }
+
+/// Review finding #6: `PUT` to a failing stream (`/dev/full` on Linux) must
+/// raise a trappable error rather than reporting success.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_put_reports_write_failure() {
+    let out = compile_and_run(
+        r#"
+ON ERROR GOTO H
+A$ = "hello"
+OPEN "/dev/full" FOR BINARY AS #1
+E1 = 0: PUT #1, , A$
+CLOSE #1
+OPEN "/dev/full" FOR RANDOM AS #2 LEN = 16
+FIELD #2, 16 AS F$
+LSET F$ = "hello"
+E2 = 0: PUT #2, 1
+E3 = 0: PUT #2, 1, A$
+CLOSE #2
+PRINT E1; E2; E3
+END
+H:
+IF E1 = 0 THEN
+    E1 = ERR
+ELSEIF E2 = 0 THEN
+    E2 = ERR
+ELSE
+    E3 = ERR
+END IF
+RESUME NEXT
+"#,
+    )
+    .unwrap();
+    let nums: Vec<i32> = out
+        .split_whitespace()
+        .map(|s| s.parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(nums.len(), 3, "got: {out:?}");
+    assert!(
+        nums.iter().all(|&e| e != 0),
+        "expected non-zero errors, got {nums:?}"
+    );
+}
+
+/// Review finding #7: `SLEEP` with no argument (or 0) must discard the whole
+/// pause line through newline rather than eating one byte of the next `INPUT`.
+#[test]
+fn test_sleep_zero_does_not_steal_input_bytes() {
+    let out = crate::common::compile_and_run_with_stdin(
+        "SLEEP\nINPUT A$\nPRINT \"[\"; A$; \"]\"\n",
+        "xyz\nreal\n",
+    )
+    .unwrap();
+    assert!(out.contains("[real]"), "got: {out:?}");
+}
+
+/// Review finding #9: `GET`/`PUT` of a record larger than the thread stack
+/// (e.g. >10 MB) must use a heap staging buffer rather than overflowing the
+/// stack.
+#[test]
+fn test_get_put_huge_record_does_not_overflow_stack() {
+    let mut src = String::from("TYPE HugeRec\n");
+    for i in 0..320 {
+        src.push_str(&format!("  F{i} AS STRING * 32767\n"));
+    }
+    src.push_str("END TYPE\n");
+    src.push_str(
+        r#"
+DIM A AS HugeRec
+DIM B AS HugeRec
+A.F0 = "START"
+A.F319 = "FINISH"
+OPEN "huge.dat" FOR BINARY AS #1
+PUT #1, 1, A
+GET #1, 1, B
+CLOSE #1
+KILL "huge.dat"
+PRINT LEN(A); RTRIM$(B.F0); "|"; RTRIM$(B.F319)
+"#,
+    );
+    let (out, _tmp) = compile_and_run_with_files(&src, |_| Ok(())).unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["10485440 START|FINISH"]);
+}
+
+/// Review finding #10: `NAME "a1" AS "nodir/b"` when `"a1"` exists and the
+/// destination directory is missing must report error 76 (Path not found),
+/// not 53 (File not found).
+#[test]
+fn test_name_missing_dest_dir_reports_path_not_found() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+OPEN "a1" FOR OUTPUT AS #1
+PRINT #1, "hi"
+CLOSE #1
+E = 0: NAME "a1" AS "nodir/b"
+PRINT "nodir_err"; E
+E = 0: NAME "missing_src" AS "b"
+PRINT "nosrc_err"; E
+KILL "a1"
+END
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec!["nodir_err 76", "nosrc_err 53"]
+    );
+}

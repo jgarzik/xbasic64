@@ -37,8 +37,9 @@ impl Parser {
     pub(super) fn parse_exit(&mut self) -> PResult<StmtKind> {
         self.advance(); // consume EXIT
         match self.advance() {
-            Token::For => Ok(StmtKind::ExitLoop { is_for: true }),
-            Token::Do | Token::While => Ok(StmtKind::ExitLoop { is_for: false }),
+            Token::For => Ok(StmtKind::ExitLoop(LoopKind::For)),
+            Token::Do => Ok(StmtKind::ExitLoop(LoopKind::Do)),
+            Token::While => Ok(StmtKind::ExitLoop(LoopKind::While)),
             Token::Sub | Token::Function => Ok(StmtKind::ExitProc),
             tok => err(format!(
                 "Expected FOR, DO, WHILE, SUB or FUNCTION after EXIT, got {}",

@@ -745,7 +745,7 @@ pub(crate) fn for_each_expr<'a>(stmt: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
         | StmtKind::Return(_)
         | StmtKind::Sub { .. }
         | StmtKind::Function { .. }
-        | StmtKind::ExitLoop { .. }
+        | StmtKind::ExitLoop(_)
         | StmtKind::ExitProc
         | StmtKind::OptionBase(_)
         | StmtKind::TypeDef { .. }
@@ -947,7 +947,7 @@ pub(crate) fn for_each_expr_mut(stmt: &mut Stmt, f: &mut impl FnMut(&mut Expr)) 
         | StmtKind::Return(_)
         | StmtKind::Sub { .. }
         | StmtKind::Function { .. }
-        | StmtKind::ExitLoop { .. }
+        | StmtKind::ExitLoop(_)
         | StmtKind::ExitProc
         | StmtKind::OptionBase(_)
         | StmtKind::TypeDef { .. }
@@ -971,7 +971,7 @@ struct Analyzer {
     erased: HashSet<String>,
     diagnostics: Vec<Diagnostic>,
     /// Enclosing loops, innermost last: true for FOR, false for WHILE/DO.
-    loops: Vec<bool>,
+    loops: Vec<LoopKind>,
     /// Whether the walk is currently inside a procedure body.
     in_proc: bool,
     /// Whether runtime checks are compiled in (false under `--unsafe`).
