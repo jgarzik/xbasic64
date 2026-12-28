@@ -184,7 +184,7 @@ impl FnGen<'_> {
             let info = ArrayInfo { loc, ndims: rank };
             // Populate record element widths up front so references lowered
             // textually before DIM (reached via GOTO/GOSUB) know the stride.
-            if let Some(ty @ TypeRef::Record(_)) = self.cg.symbols.typed_var(&scope, &name) {
+            if let Some(ty @ TypeRef::Record(_)) = self.cg.symbols.typed_array(&scope, &name) {
                 let words = self.cg.symbols.type_words(ty);
                 if self.current_proc.is_some() {
                     self.proc_record_elem_words.insert(name.clone(), words);
@@ -300,9 +300,17 @@ impl FnGen<'_> {
         self.cg.record_elem_words.get(&upper).copied()
     }
 
+    /// Declared element type of an array, when given one with `DIM a(n) AS`.
+    pub(super) fn typed_array(&self, name: &str) -> Option<TypeRef> {
+        self.cg
+            .symbols
+            .typed_array(&self.sema_scope(), name)
+            .cloned()
+    }
+
     /// Type of an array's elements, when it was declared `DIM a(n) AS T`.
     pub(super) fn array_elem_type(&self, name: &str) -> Option<TypeRef> {
-        let ty = self.typed_var(name)?;
+        let ty = self.typed_array(name)?;
         (matches!(ty, TypeRef::Record(_)) && self.record_elem_words_of(name).is_some())
             .then_some(ty)
     }
@@ -311,7 +319,7 @@ impl FnGen<'_> {
     /// clause -- `DIM A(3) AS INTEGER` is an array of INTEGERs whatever the
     /// name says -- or its name's suffix.
     pub(super) fn array_value_type(&self, name: &str) -> TypeRef {
-        match self.typed_var(name) {
+        match self.typed_array(name) {
             Some(TypeRef::Record(_)) | None => type_ref_of(DataType::from_suffix(name)),
             Some(t) => t,
         }

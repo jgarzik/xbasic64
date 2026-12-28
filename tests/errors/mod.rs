@@ -3305,3 +3305,57 @@ fn test_function_returning_field_bound_string() {
     .unwrap();
     assert_eq!(out.trim(), "[ABCD|ok]");
 }
+
+/// Type errors in MID$, record fields, control conditions, SELECT CASE,
+/// STRING$, FOR, LOC, and STATIC must be cleanly rejected by sema (exit 1)
+/// rather than reaching codegen and panicking (exit 101).
+#[test]
+fn test_sema_rejects_type_errors_that_formerly_panicked_codegen() {
+    let cases = [
+        // MID$ statement
+        "A$ = \"abc\"\nMID$(A$, \"x\") = \"z\"\n",
+        "A$ = \"abc\"\nMID$(A$, 1, \"x\") = \"z\"\n",
+        "A$ = \"abc\"\nMID$(A$, 1) = 42\n",
+        "N% = 1\nMID$(N%, 1) = \"a\"\n",
+        "DIM A$(3)\nMID$(A$(\"bad\"), 1) = \"a\"\n",
+        // FieldAssign and indexed Expr::Field
+        "TYPE P\nX AS INTEGER\nS AS STRING * 4\nEND TYPE\nDIM A AS P\nA.X = \"hi\"\n",
+        "TYPE P\nX AS INTEGER\nS AS STRING * 4\nEND TYPE\nDIM A AS P\nA.S = 42\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM R(2) AS P\nR(\"bad\").X = 1\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM R(2) AS P\nPRINT R(\"bad\").X\n",
+        // Control flow, DIM, I/O, Unary numeric requirements
+        "IF \"a\" THEN PRINT 1\n",
+        "WHILE \"a\"\nWEND\n",
+        "DO WHILE \"a\"\nLOOP\n",
+        "L:\nON \"a\" GOTO L\n",
+        "L:\nON \"a\" GOSUB L\n",
+        "DIM A(\"a\")\n",
+        "DIM A(1)\nREDIM A(\"a\")\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nFIELD #1, \"a\" AS F$\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nGET #1, \"a\"\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nLOCK #1, \"a\"\n",
+        "PRINT -\"a\"\n",
+        "PRINT NOT \"a\"\n",
+        // SELECT CASE type mismatch
+        "SELECT CASE 1\nCASE \"a\"\nEND SELECT\n",
+        "SELECT CASE \"a\"\nCASE 1\nEND SELECT\n",
+        // STRING$ first argument must be numeric
+        "PRINT STRING$(\"a\", 65)\n",
+        // FOR control variable declared AS STRING or TYPE
+        "DIM S AS STRING\nFOR S = 1 TO 3\nNEXT\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM A AS P\nFOR A = 1 TO 3\nNEXT\n",
+        // LOC compile-time file number range check
+        "PRINT LOC(99)\n",
+        // STATIC with undefined TYPE
+        "SUB S\nSTATIC X AS NoSuchType\nEND SUB\n",
+    ];
+    for src in cases {
+        let err = compile_only(src).unwrap_err();
+        assert!(
+            err.is_clean_rejection(),
+            "expected clean rejection (exit 1), got {:?}:\n{src}\nstderr: {}",
+            err.exit_code,
+            err.stderr
+        );
+    }
+}

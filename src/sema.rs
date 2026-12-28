@@ -340,8 +340,10 @@ pub struct Symbols {
     pub option_base: i64,
     /// User-defined TYPEs, by upper-case name.
     pub records: HashMap<String, RecordInfo>,
-    /// Variables declared with `DIM ... AS`, by (scope, upper-case name).
+    /// Variables declared with `DIM ... AS` (scalars), by (scope, upper-case name).
     pub typed_vars: HashMap<(Scope, String), TypeRef>,
+    /// Arrays declared with `DIM a(n) AS` or `SUB f(a() AS T)`, by (scope, upper-case name).
+    pub typed_arrays: HashMap<(Scope, String), TypeRef>,
     /// Module-level scalars and arrays `DIM SHARED` makes visible inside every
     /// procedure.
     pub shared_all: NameSets,
@@ -438,6 +440,20 @@ impl Symbols {
         self.typed_vars.get(&(Scope::Module, upper))
     }
 
+    /// Look up an array's declared element type, preferring the current scope.
+    pub fn typed_array(&self, scope: &Scope, name: &str) -> Option<&TypeRef> {
+        let upper = name.to_uppercase();
+        if let Scope::Proc(p) = scope {
+            if let Some(t) = self.typed_arrays.get(&(scope.clone(), upper.clone())) {
+                return Some(t);
+            }
+            if !self.shares(p, &upper, true) {
+                return None;
+            }
+        }
+        self.typed_arrays.get(&(Scope::Module, upper))
+    }
+
     /// Look up a typed variable declared in exactly `scope`, with no fallback.
     ///
     /// Codegen uses this to tell a procedure-local record from a module-level
@@ -525,7 +541,133 @@ fn apply_default_types(program: &mut Program) {
         return; // no DEF* in the program, or all of them redundant
     }
     let procs = procedure_names(&program.statements);
-    rewrite_names(&mut program.statements, &table, &procs);
+    let as_typed = collect_as_typed(&program.statements);
+    rewrite_names(
+        &mut program.statements,
+        &Scope::Module,
+        &table,
+        &procs,
+        &as_typed,
+    );
+}
+
+/// Names explicitly declared with `AS`, per scope, separated into scalars and
+/// arrays so `DEF*` never appends a suffix to an explicitly typed variable,
+/// record, array, or parameter.
+#[derive(Default)]
+struct AsTyped {
+    module: NameSets,
+    shared_all: NameSets,
+    procs: HashMap<String, NameSets>,
+    proc_shared: HashMap<String, NameSets>,
+    def_fns: HashSet<String>,
+}
+
+impl AsTyped {
+    fn is_typed(&self, scope: &Scope, name: &str, array: bool) -> bool {
+        match scope {
+            Scope::Module => self.module.contains(name, array),
+            Scope::Proc(p) => {
+                let up = p.to_uppercase();
+                if self.procs.get(&up).is_some_and(|s| s.contains(name, array)) {
+                    return true;
+                }
+                let shares = self.def_fns.contains(&up)
+                    || self.shared_all.contains(name, array)
+                    || self
+                        .proc_shared
+                        .get(&up)
+                        .is_some_and(|s| s.contains(name, array));
+                shares && self.module.contains(name, array)
+            }
+        }
+    }
+}
+
+fn collect_as_typed(stmts: &[Stmt]) -> AsTyped {
+    fn walk(stmts: &[Stmt], scope: &Scope, out: &mut AsTyped) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Dim { shared, decls } => {
+                    for d in decls {
+                        let is_arr = d.dimensions.is_some();
+                        if *shared && *scope == Scope::Module {
+                            out.shared_all.insert(&d.name, is_arr);
+                        }
+                        if d.ty.is_some() {
+                            match scope {
+                                Scope::Module => out.module.insert(&d.name, is_arr),
+                                Scope::Proc(p) => out
+                                    .procs
+                                    .entry(p.to_uppercase())
+                                    .or_default()
+                                    .insert(&d.name, is_arr),
+                            }
+                        }
+                    }
+                }
+                StmtKind::Redim { decls, .. } => {
+                    for d in decls {
+                        if d.ty.is_some() {
+                            let is_arr = d.dimensions.is_some();
+                            match scope {
+                                Scope::Module => out.module.insert(&d.name, is_arr),
+                                Scope::Proc(p) => out
+                                    .procs
+                                    .entry(p.to_uppercase())
+                                    .or_default()
+                                    .insert(&d.name, is_arr),
+                            }
+                        }
+                    }
+                }
+                StmtKind::Shared(items) => {
+                    if let Scope::Proc(p) = scope {
+                        let entry = out.proc_shared.entry(p.to_uppercase()).or_default();
+                        for item in items {
+                            entry.insert(&item.name, item.array);
+                        }
+                    }
+                }
+                StmtKind::Static(items) => {
+                    if let Scope::Proc(p) = scope {
+                        let entry = out.procs.entry(p.to_uppercase()).or_default();
+                        for item in items {
+                            if item.ty.is_some() {
+                                entry.insert(&item.name, item.array);
+                            }
+                        }
+                    }
+                }
+                StmtKind::Sub {
+                    name, params, body, ..
+                }
+                | StmtKind::Function {
+                    name, params, body, ..
+                } => {
+                    let up = name.to_uppercase();
+                    if matches!(stmt.kind, StmtKind::Function { def_fn: true, .. }) {
+                        out.def_fns.insert(up.clone());
+                    }
+                    let entry = out.procs.entry(up.clone()).or_default();
+                    for p in params {
+                        if p.ty.is_some() {
+                            entry.insert(&p.name, p.array);
+                        }
+                    }
+                    walk(body, &Scope::Proc(up), out);
+                }
+                _ => {
+                    for body in child_bodies(stmt) {
+                        walk(body, scope, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = AsTyped::default();
+    walk(stmts, &Scope::Module, &mut out);
+    out
 }
 
 /// The default type for each initial letter, `A` first.
@@ -593,33 +735,76 @@ fn defaulted(name: &str, table: &[DataType; 26], procs: &HashSet<String>) -> Opt
 ///
 /// Record field names and TYPE names are deliberately absent: a field's type
 /// comes from its own `AS` clause, and a TYPE name is not a value at all.
-fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<String>) {
-    fn expr(e: &mut Expr, table: &[DataType; 26], procs: &HashSet<String>) {
+/// Names declared with `AS` in the current scope are also left alone.
+fn rewrite_names(
+    stmts: &mut [Stmt],
+    scope: &Scope,
+    table: &[DataType; 26],
+    procs: &HashSet<String>,
+    as_typed: &AsTyped,
+) {
+    fn maybe_default(
+        name: &str,
+        is_array: bool,
+        scope: &Scope,
+        table: &[DataType; 26],
+        procs: &HashSet<String>,
+        as_typed: &AsTyped,
+    ) -> Option<String> {
+        if as_typed.is_typed(scope, name, is_array) {
+            return None;
+        }
+        defaulted(name, table, procs)
+    }
+
+    fn expr(
+        e: &mut Expr,
+        scope: &Scope,
+        table: &[DataType; 26],
+        procs: &HashSet<String>,
+        as_typed: &AsTyped,
+    ) {
         match e {
-            Expr::Variable(name) | Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {
-                if let Some(renamed) = defaulted(name, table, procs) {
+            Expr::Variable(name) => {
+                if let Some(renamed) = maybe_default(name, false, scope, table, procs, as_typed) {
+                    *name = renamed;
+                }
+            }
+            Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {
+                if let Some(renamed) = maybe_default(name, true, scope, table, procs, as_typed) {
                     *name = renamed;
                 }
             }
             _ => {}
         }
         match e {
-            Expr::Unary { operand, .. } | Expr::Paren(operand) => expr(operand, table, procs),
+            Expr::Unary { operand, .. } | Expr::Paren(operand) => {
+                expr(operand, scope, table, procs, as_typed)
+            }
             Expr::Binary { left, right, .. } => {
-                expr(left, table, procs);
-                expr(right, table, procs);
+                expr(left, scope, table, procs, as_typed);
+                expr(right, scope, table, procs, as_typed);
             }
-            Expr::Field { base, .. } => expr(base, table, procs),
-            Expr::ArrayAccess { indices, .. } => {
-                indices.iter_mut().for_each(|i| expr(i, table, procs))
-            }
-            Expr::FnCall { args, .. } => args.iter_mut().for_each(|a| expr(a, table, procs)),
+            Expr::Field { base, .. } => expr(base, scope, table, procs, as_typed),
+            Expr::ArrayAccess { indices, .. } => indices
+                .iter_mut()
+                .for_each(|i| expr(i, scope, table, procs, as_typed)),
+            Expr::FnCall { args, .. } => args
+                .iter_mut()
+                .for_each(|a| expr(a, scope, table, procs, as_typed)),
             Expr::Literal(_) | Expr::Variable(_) => {}
         }
     }
 
-    fn lvalue(lv: &mut LValue, table: &[DataType; 26], procs: &HashSet<String>) {
-        if let Some(renamed) = defaulted(&lv.name, table, procs) {
+    fn lvalue(
+        lv: &mut LValue,
+        scope: &Scope,
+        table: &[DataType; 26],
+        procs: &HashSet<String>,
+        as_typed: &AsTyped,
+    ) {
+        let is_arr = lv.indices.is_some();
+        if let Some(renamed) = maybe_default(&lv.name, is_arr, scope, table, procs, as_typed) {
             lv.name = renamed;
         }
     }
@@ -627,27 +812,25 @@ fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<Str
     for stmt in stmts.iter_mut() {
         // Every expression the statement holds, including those inside the
         // LValues it owns -- `for_each_expr_mut` already visits both.
-        for_each_expr_mut(stmt, &mut |e| expr(e, table, procs));
+        for_each_expr_mut(stmt, &mut |e| expr(e, scope, table, procs, as_typed));
 
         // The names a statement carries outside an expression, including the
         // LValues `for_each_expr_mut` does not reach.
-        //
-        // Deliberately without a wildcard, like `for_each_expr_mut` and
-        // `gen_stmt`: a statement kind that carries a name and is missing here
-        // keeps the name the program wrote, while every other mention of it is
-        // renamed, so the two stop matching and the statement silently does
-        // nothing. `ERASE` did exactly that -- it sat in the wildcard, went on
-        // naming `A` after `DEFINT A-Z` had made the array `A%`, and erased
-        // nothing. A new variant is now a compile error until it says which it
-        // is.
         match &mut stmt.kind {
-            StmtKind::Let { name, .. } | StmtKind::Const { name, .. } => {
-                if let Some(renamed) = defaulted(name, table, procs) {
+            StmtKind::Let { name, indices, .. } => {
+                if let Some(renamed) =
+                    maybe_default(name, indices.is_some(), scope, table, procs, as_typed)
+                {
+                    *name = renamed;
+                }
+            }
+            StmtKind::Const { name, .. } => {
+                if let Some(renamed) = maybe_default(name, false, scope, table, procs, as_typed) {
                     *name = renamed;
                 }
             }
             StmtKind::For { var, .. } => {
-                if let Some(renamed) = defaulted(var, table, procs) {
+                if let Some(renamed) = maybe_default(var, false, scope, table, procs, as_typed) {
                     *var = renamed;
                 }
             }
@@ -655,7 +838,14 @@ fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<Str
                 for d in decls.iter_mut() {
                     // A declarator with an `AS` clause states its own type.
                     if d.ty.is_none()
-                        && let Some(renamed) = defaulted(&d.name, table, procs)
+                        && let Some(renamed) = maybe_default(
+                            &d.name,
+                            d.dimensions.is_some(),
+                            scope,
+                            table,
+                            procs,
+                            as_typed,
+                        )
                     {
                         d.name = renamed;
                     }
@@ -664,18 +854,21 @@ fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<Str
             StmtKind::Shared(items) | StmtKind::Static(items) => {
                 for item in items.iter_mut() {
                     if item.ty.is_none()
-                        && let Some(renamed) = defaulted(&item.name, table, procs)
+                        && let Some(renamed) =
+                            maybe_default(&item.name, item.array, scope, table, procs, as_typed)
                     {
                         item.name = renamed;
                     }
                 }
             }
-            StmtKind::Sub { params, .. }
-            | StmtKind::Function { params, .. }
-            | StmtKind::Declare { params, .. } => {
+            StmtKind::Sub { name, params, .. }
+            | StmtKind::Function { name, params, .. }
+            | StmtKind::Declare { name, params, .. } => {
+                let proc_scope = Scope::Proc(name.to_uppercase());
                 for p in params.iter_mut() {
                     if p.ty.is_none()
-                        && let Some(renamed) = defaulted(&p.name, table, procs)
+                        && let Some(renamed) =
+                            maybe_default(&p.name, p.array, &proc_scope, table, procs, as_typed)
                     {
                         p.name = renamed;
                     }
@@ -683,31 +876,28 @@ fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<Str
             }
             StmtKind::Erase(names) => {
                 for name in names.iter_mut() {
-                    if let Some(renamed) = defaulted(name, table, procs) {
+                    if let Some(renamed) = maybe_default(name, true, scope, table, procs, as_typed)
+                    {
                         *name = renamed;
                     }
                 }
             }
-            // The operand is an expression, which `for_each_expr_mut` reaches;
-            // there is no name of its own to rename.
             StmtKind::RaiseError(_) => {}
-            // A handler is a branch target, and a label is not a variable --
-            // the same reason GOTO and GOSUB are left alone here.
             StmtKind::OnError(_) | StmtKind::Resume(_) => {}
-            StmtKind::Input { vars, .. } | StmtKind::Read(vars) => {
-                vars.iter_mut().for_each(|v| lvalue(v, table, procs))
-            }
-            StmtKind::LineInput { var, .. } => lvalue(var, table, procs),
+            StmtKind::Input { vars, .. } | StmtKind::Read(vars) => vars
+                .iter_mut()
+                .for_each(|v| lvalue(v, scope, table, procs, as_typed)),
+            StmtKind::LineInput { var, .. } => lvalue(var, scope, table, procs, as_typed),
             StmtKind::Swap(a, b) => {
-                lvalue(a, table, procs);
-                lvalue(b, table, procs);
+                lvalue(a, scope, table, procs, as_typed);
+                lvalue(b, scope, table, procs, as_typed);
             }
             StmtKind::MidAssign { target, .. }
             | StmtKind::FieldAssign { target, .. }
-            | StmtKind::SetField { target, .. } => lvalue(target, table, procs),
+            | StmtKind::SetField { target, .. } => lvalue(target, scope, table, procs, as_typed),
             StmtKind::Field { fields, .. } => fields
                 .iter_mut()
-                .for_each(|f| lvalue(&mut f.target, table, procs)),
+                .for_each(|f| lvalue(&mut f.target, scope, table, procs, as_typed)),
 
             // Nothing outside an expression to rename. A procedure call names
             // a procedure, a GOTO names a label, and neither is a variable.
@@ -752,21 +942,25 @@ fn rewrite_names(stmts: &mut [Stmt], table: &[DataType; 26], procs: &HashSet<Str
                 else_branch,
                 ..
             } => {
-                rewrite_names(then_branch, table, procs);
+                rewrite_names(then_branch, scope, table, procs, as_typed);
                 if let Some(eb) = else_branch {
-                    rewrite_names(eb, table, procs);
+                    rewrite_names(eb, scope, table, procs, as_typed);
                 }
             }
             StmtKind::SelectCase { cases, .. } => {
                 for (_, body) in cases.iter_mut() {
-                    rewrite_names(body, table, procs);
+                    rewrite_names(body, scope, table, procs, as_typed);
                 }
             }
             StmtKind::For { body, .. }
             | StmtKind::While { body, .. }
-            | StmtKind::DoLoop { body, .. }
-            | StmtKind::Sub { body, .. }
-            | StmtKind::Function { body, .. } => rewrite_names(body, table, procs),
+            | StmtKind::DoLoop { body, .. } => {
+                rewrite_names(body, scope, table, procs, as_typed);
+            }
+            StmtKind::Sub { name, body, .. } | StmtKind::Function { name, body, .. } => {
+                let proc_scope = Scope::Proc(name.to_uppercase());
+                rewrite_names(body, &proc_scope, table, procs, as_typed);
+            }
             _ => {}
         }
     }
@@ -1161,10 +1355,18 @@ impl Analyzer {
                     // A STATIC name with a type is a typed local like DIM AS.
                     if what == "STATIC" {
                         for item in items {
-                            if let (Some(ty), false) = (&item.ty, item.array) {
-                                self.symbols
-                                    .typed_vars
-                                    .insert((scope.clone(), item.name.to_uppercase()), ty.clone());
+                            if let Some(ty) = &item.ty {
+                                if let TypeRef::Record(r) = ty
+                                    && !self.symbols.records.contains_key(normalized(r))
+                                {
+                                    self.error(stmt.line, format!("undefined TYPE '{}'", r));
+                                }
+                                let map = if item.array {
+                                    &mut self.symbols.typed_arrays
+                                } else {
+                                    &mut self.symbols.typed_vars
+                                };
+                                map.insert((scope.clone(), item.name.to_uppercase()), ty.clone());
                             }
                         }
                     }
@@ -1212,13 +1414,23 @@ impl Analyzer {
                             {
                                 self.error(stmt.line, format!("undefined TYPE '{}'", r));
                             }
-                            if self.symbols.typed_vars.contains_key(&key) && !is_redim {
+                            let is_arr = decl.dimensions.is_some();
+                            let already = if is_arr {
+                                self.symbols.typed_arrays.contains_key(&key)
+                            } else {
+                                self.symbols.typed_vars.contains_key(&key)
+                            };
+                            if already && !is_redim {
                                 self.error(
                                     stmt.line,
                                     format!("'{}' is already declared", decl.name),
                                 );
                             }
-                            self.symbols.typed_vars.insert(key.clone(), ty.clone());
+                            if is_arr {
+                                self.symbols.typed_arrays.insert(key.clone(), ty.clone());
+                            } else {
+                                self.symbols.typed_vars.insert(key.clone(), ty.clone());
+                            }
                         }
 
                         let Some(dims) = &decl.dimensions else {
@@ -1355,6 +1567,20 @@ impl Analyzer {
                         if rank.is_none() {
                             self.unranked_array_params
                                 .insert((name.to_uppercase(), p.name.to_uppercase()));
+                        }
+                        if let Some(ty) = &p.ty {
+                            if let TypeRef::Record(r) = ty
+                                && !self.symbols.records.contains_key(normalized(r))
+                            {
+                                self.error(
+                                    stmt.line,
+                                    format!("parameter '{}' uses undefined TYPE '{}'", p.name, r),
+                                );
+                            }
+                            self.symbols.typed_arrays.insert(
+                                (Scope::Proc(name.clone()), p.name.to_uppercase()),
+                                ty.clone(),
+                            );
                         }
                     }
                     // A parameter with an AS clause is a typed variable inside
@@ -1643,29 +1869,36 @@ impl Analyzer {
                     }
                     // An array element is typed by its array's AS clause, or
                     // its name's suffix.
-                    let is_string = self.declared_type(name, scope) == Some(DataType::String);
-                    self.check_assign_types(name, is_string, value, scope, line);
+                    if let Some(TypeRef::Record(rname)) = self.symbols.typed_array(scope, name) {
+                        let rname = rname.clone();
+                        let matches_type = matches!(
+                            self.record_type_of(value, scope),
+                            Some(TypeRef::Record(sname)) if sname.eq_ignore_ascii_case(&rname)
+                        );
+                        if !matches_type {
+                            self.error(
+                                line,
+                                format!(
+                                    "'{}' elements can only be assigned another {} record",
+                                    name, rname
+                                ),
+                            );
+                        }
+                    } else {
+                        let is_string =
+                            self.declared_array_type(name, scope) == Some(DataType::String);
+                        self.check_assign_types(name, is_string, value, scope, line);
+                    }
                 } else if let Some(target_ty) = self.symbols.typed_var(scope, name).cloned() {
                     if !matches!(target_ty, TypeRef::Record(_)) {
                         let is_string = matches!(target_ty, TypeRef::FixedString(_));
                         self.check_assign_types(name, is_string, value, scope, line);
                     }
                     if let TypeRef::Record(rname) = &target_ty {
-                        // The source may be another record variable, or an
-                        // element of an array of the same record type.
-                        let src_name = match value {
-                            Expr::Variable(src)
-                            | Expr::ArrayAccess { name: src, .. }
-                            | Expr::FnCall { name: src, .. } => Some(src),
-                            _ => None,
-                        };
-                        let matches_type = src_name.is_some_and(|src| {
-                            matches!(
-                                self.symbols.typed_var(scope, src),
-                                Some(TypeRef::Record(sname))
-                                    if sname.to_uppercase() == rname.to_uppercase()
-                            )
-                        });
+                        let matches_type = matches!(
+                            self.record_type_of(value, scope),
+                            Some(TypeRef::Record(sname)) if sname.eq_ignore_ascii_case(rname)
+                        );
                         if !matches_type {
                             self.error(
                                 line,
@@ -1680,18 +1913,22 @@ impl Analyzer {
             }
             StmtKind::FieldAssign { target, value } => {
                 self.check_expr(value, scope, line);
-                // Rebuild the access as an expression to reuse one checker.
-                let mut e = Expr::Variable(target.name.clone());
-                for f in &target.fields {
-                    e = Expr::Field {
-                        base: Box::new(e),
-                        field: f.clone(),
-                    };
-                }
-                if let Some(ty) = self.check_field_path(&e, scope, line)
-                    && matches!(ty, TypeRef::Record(_))
-                {
-                    self.error(line, "cannot assign to a whole record; assign its fields");
+                // Rebuild the full target (including any array subscripts) so
+                // one checker validates subscripts, path, and type match.
+                let e = lvalue_as_expr(target);
+                if let Some(ty) = self.check_field_path(&e, scope, line) {
+                    if matches!(ty, TypeRef::Record(_)) {
+                        self.error(line, "cannot assign to a whole record; assign its fields");
+                    } else {
+                        let is_string = matches!(ty, TypeRef::FixedString(_));
+                        self.check_assign_types(
+                            &lvalue_text(target),
+                            is_string,
+                            value,
+                            scope,
+                            line,
+                        );
+                    }
                 }
             }
             StmtKind::Call { name, args } => {
@@ -1774,6 +2011,8 @@ impl Analyzer {
                 else_branch,
             } => {
                 self.check_expr(condition, scope, line);
+                self.reject_record_value(condition, scope, line);
+                self.require_numeric(condition, scope, line, "an IF condition");
                 self.check(then_branch, scope);
                 if let Some(eb) = else_branch {
                     self.check(eb, scope);
@@ -1786,7 +2025,9 @@ impl Analyzer {
                 step,
                 body,
             } => {
-                if var.ends_with('$') {
+                if self.scalar_is_string(var, scope)
+                    || matches!(self.symbols.typed_var(scope, var), Some(TypeRef::Record(_)))
+                {
                     self.error(line, "a FOR control variable must be numeric");
                 }
                 self.reject_const_target(var, line, "a FOR loop");
@@ -1804,6 +2045,8 @@ impl Analyzer {
             }
             StmtKind::While { condition, body } => {
                 self.check_expr(condition, scope, line);
+                self.reject_record_value(condition, scope, line);
+                self.require_numeric(condition, scope, line, "a WHILE condition");
                 self.loops.push(false);
                 self.check(body, scope);
                 self.loops.pop();
@@ -1813,6 +2056,8 @@ impl Analyzer {
             } => {
                 if let Some(c) = condition {
                     self.check_expr(c, scope, line);
+                    self.reject_record_value(c, scope, line);
+                    self.require_numeric(c, scope, line, "a DO/LOOP condition");
                 }
                 self.loops.push(false);
                 self.check(body, scope);
@@ -1820,15 +2065,26 @@ impl Analyzer {
             }
             StmtKind::SelectCase { expr, cases } => {
                 self.check_expr(expr, scope, line);
+                self.reject_record_value(expr, scope, line);
+                let sel_str = self.expr_is_string(expr, scope);
                 for (clauses, body) in cases {
                     for clause in clauses.iter().flatten() {
+                        let check_case_val = |this: &mut Self, e: &Expr| {
+                            this.check_expr(e, scope, line);
+                            this.reject_record_value(e, scope, line);
+                            if let (Some(s), Some(c)) = (sel_str, this.expr_is_string(e, scope))
+                                && s != c
+                            {
+                                this.error(line, "CASE value does not match SELECT CASE type");
+                            }
+                        };
                         match clause {
                             CaseClause::Value(e) | CaseClause::Compare(_, e) => {
-                                self.check_expr(e, scope, line)
+                                check_case_val(self, e)
                             }
                             CaseClause::Range(lo, hi) => {
-                                self.check_expr(lo, scope, line);
-                                self.check_expr(hi, scope, line);
+                                check_case_val(self, lo);
+                                check_case_val(self, hi);
                             }
                         }
                     }
@@ -1840,12 +2096,16 @@ impl Analyzer {
             StmtKind::Return(Some(target)) => self.check_target(target, scope, line, "RETURN"),
             StmtKind::OnGoto { expr, targets } => {
                 self.check_expr(expr, scope, line);
+                self.reject_record_value(expr, scope, line);
+                self.require_numeric(expr, scope, line, "ON ... GOTO");
                 for t in targets {
                     self.check_target(t, scope, line, "ON ... GOTO");
                 }
             }
             StmtKind::OnGosub { expr, targets } => {
                 self.check_expr(expr, scope, line);
+                self.reject_record_value(expr, scope, line);
+                self.require_numeric(expr, scope, line, "ON ... GOSUB");
                 for t in targets {
                     self.check_target(t, scope, line, "ON ... GOSUB");
                 }
@@ -1855,9 +2115,13 @@ impl Analyzer {
                 for decl in decls {
                     for d in decl.dimensions.iter().flatten() {
                         self.check_expr(d, scope, line);
+                        self.reject_record_value(d, scope, line);
+                        self.require_numeric(d, scope, line, "an array bound");
                     }
                     for d in decl.lowers.iter().flatten() {
                         self.check_expr(d, scope, line);
+                        self.reject_record_value(d, scope, line);
+                        self.require_numeric(d, scope, line, "an array lower bound");
                     }
                 }
             }
@@ -1866,6 +2130,8 @@ impl Analyzer {
                     let dims = decl.dimensions.as_deref().unwrap_or(&[]);
                     for d in dims.iter().chain(decl.lowers.iter().flatten()) {
                         self.check_expr(d, scope, line);
+                        self.reject_record_value(d, scope, line);
+                        self.require_numeric(d, scope, line, "an array bound");
                     }
                 }
             }
@@ -1949,6 +2215,8 @@ impl Analyzer {
                 self.check_file_num(file_num, scope, line);
                 for f in fields {
                     self.check_expr(&f.width, scope, line);
+                    self.reject_record_value(&f.width, scope, line);
+                    self.require_numeric(&f.width, scope, line, "a FIELD width");
                     self.reject_const_lvalue(&f.target, line, "FIELD");
                     // A field names a slice of the record buffer, so only a
                     // string variable can hold one.
@@ -1962,6 +2230,7 @@ impl Analyzer {
                         self.check_array_use(&f.target.name, indices.len(), scope, line);
                         for e in indices {
                             self.check_expr(e, scope, line);
+                            self.require_numeric(e, scope, line, "an array subscript");
                         }
                     }
                 }
@@ -1987,6 +2256,7 @@ impl Analyzer {
                     self.check_array_use(&target.name, indices.len(), scope, line);
                     for e in indices {
                         self.check_expr(e, scope, line);
+                        self.require_numeric(e, scope, line, "an array subscript");
                     }
                 }
             }
@@ -1996,6 +2266,8 @@ impl Analyzer {
                 self.check_file_num(file_num, scope, line);
                 if let Some(r) = record {
                     self.check_expr(r, scope, line);
+                    self.reject_record_value(r, scope, line);
+                    self.require_numeric(r, scope, line, "a record number");
                 }
             }
             StmtKind::Lock {
@@ -2004,8 +2276,12 @@ impl Analyzer {
                 self.check_file_num(file_num, scope, line);
                 if let Some((start, end)) = range {
                     self.check_expr(start, scope, line);
+                    self.reject_record_value(start, scope, line);
+                    self.require_numeric(start, scope, line, "a LOCK start record");
                     if let Some(e) = end {
                         self.check_expr(e, scope, line);
+                        self.reject_record_value(e, scope, line);
+                        self.require_numeric(e, scope, line, "a LOCK end record");
                     }
                 }
             }
@@ -2099,8 +2375,36 @@ impl Analyzer {
                     self.check_numeric_operand(e, scope, line, "RANDOMIZE");
                 }
             }
-            StmtKind::MidAssign { target, .. } => {
+            StmtKind::MidAssign {
+                target,
+                start,
+                len,
+                value,
+            } => {
+                self.check_lvalue(target, scope, line);
                 self.reject_const_lvalue(target, line, "MID$");
+                if self.expr_is_string(&lvalue_as_expr(target), scope) == Some(false) {
+                    self.error(
+                        line,
+                        format!(
+                            "MID$ target '{}' must be a string variable",
+                            lvalue_text(target)
+                        ),
+                    );
+                }
+                self.check_expr(start, scope, line);
+                self.reject_record_value(start, scope, line);
+                self.require_numeric(start, scope, line, "MID$ start position");
+                if let Some(len) = len {
+                    self.check_expr(len, scope, line);
+                    self.reject_record_value(len, scope, line);
+                    self.require_numeric(len, scope, line, "MID$ length");
+                }
+                self.check_expr(value, scope, line);
+                self.reject_record_value(value, scope, line);
+                if self.expr_is_string(value, scope) == Some(false) {
+                    self.error(line, "MID$ replacement must be a string");
+                }
             }
             StmtKind::Erase(names) => {
                 for name in names {
@@ -2331,7 +2635,7 @@ impl Analyzer {
             if all_numeric && is_string {
                 return Some(format!("'{}' takes a numeric argument", name));
             }
-            if !all_numeric && is_string != want_string && name != "STRING$" {
+            if !all_numeric && is_string != want_string && !(name == "STRING$" && i == 1) {
                 return Some(format!(
                     "argument {} of '{}' must be {}",
                     i + 1,
@@ -2351,10 +2655,14 @@ impl Analyzer {
     fn reject_record_value(&mut self, e: &Expr, scope: &Scope, line: u32) {
         let name = match e {
             Expr::Variable(n) => n.clone(),
-            Expr::Field { .. } => match flatten_field_path(e) {
-                Some((base, fields)) => {
+            Expr::Field { .. } => match flatten_field_path_kind(e) {
+                Some((base, is_array, fields)) => {
                     // Resolve the path; only a record-typed result is a problem.
-                    let mut ty = match self.symbols.typed_var(scope, &base) {
+                    let mut ty = match if is_array {
+                        self.symbols.typed_array(scope, &base)
+                    } else {
+                        self.symbols.typed_var(scope, &base)
+                    } {
                         Some(t) => t.clone(),
                         None => return,
                     };
@@ -2725,7 +3033,7 @@ impl Analyzer {
                         if args.len() == 1 { "was" } else { "were" }
                     ),
                 );
-            } else if matches!(upper.as_str(), "EOF" | "LOF") {
+            } else if matches!(upper.as_str(), "EOF" | "LOF" | "LOC") {
                 // check_expr has already walked the argument on the way here.
                 self.check_file_num_value(&args[0], scope, line);
             }
@@ -2872,10 +3180,10 @@ impl Analyzer {
     /// The type of `arg` when it is a variable, array element or field --
     /// something a by-reference parameter would share -- or None for any
     /// other expression.
-    /// The type a variable or an array's elements hold: the `AS` clause it
-    /// was declared with, or its name's suffix. None for a record.
-    fn declared_type(&self, name: &str, scope: &Scope) -> Option<DataType> {
-        match self.symbols.typed_var(scope, name) {
+    /// The type an array's elements hold: its `AS` clause or its name's suffix.
+    /// None for an array of records.
+    fn declared_array_type(&self, name: &str, scope: &Scope) -> Option<DataType> {
+        match self.symbols.typed_array(scope, name) {
             Some(TypeRef::Record(_)) => None,
             Some(t) => Some(DataType::from_type_ref(t)),
             None => Some(DataType::from_suffix(name)),
@@ -2899,7 +3207,7 @@ impl Analyzer {
                     None => DataType::from_suffix(n),
                 })
             }
-            Expr::ArrayAccess { name, .. } => self.declared_type(name, scope),
+            Expr::ArrayAccess { name, .. } => self.declared_array_type(name, scope),
             Expr::FnCall { name, args }
                 if !args.is_empty()
                     && self
@@ -2907,7 +3215,7 @@ impl Analyzer {
                         .lookup_array(scope, &name.to_uppercase())
                         .is_some() =>
             {
-                self.declared_type(name, scope)
+                self.declared_array_type(name, scope)
             }
             _ => None,
         }
@@ -2991,7 +3299,7 @@ impl Analyzer {
 
     /// Element type of an array (its `AS` type if declared, else its suffix).
     fn array_elem_type_ref(&self, scope: &Scope, name: &str) -> TypeRef {
-        match self.symbols.typed_var(scope, name) {
+        match self.symbols.typed_array(scope, name) {
             Some(t) => t.clone(),
             None => suffix_type(name),
         }
@@ -3135,7 +3443,11 @@ impl Analyzer {
                     self.require_numeric(i, scope, line, "an array subscript");
                 }
             }
-            Expr::Unary { operand, .. } => self.check_expr(operand, scope, line),
+            Expr::Unary { operand, .. } => {
+                self.check_expr(operand, scope, line);
+                self.reject_record_value(operand, scope, line);
+                self.require_numeric(operand, scope, line, "a unary operator");
+            }
             // A value, so not a whole record.
             Expr::Paren(inner) => {
                 self.check_expr(inner, scope, line);
@@ -3163,8 +3475,12 @@ impl Analyzer {
     /// Unlike [`Self::check_field_path`] this reports nothing; it is used to
     /// decide whether an argument can be passed where a record is expected.
     fn record_type_of(&self, expr: &Expr, scope: &Scope) -> Option<TypeRef> {
-        let (name, fields) = flatten_field_path(expr)?;
-        let mut ty = self.symbols.typed_var(scope, &name).cloned()?;
+        let (name, is_array, fields) = flatten_field_path_kind(expr)?;
+        let mut ty = if is_array {
+            self.symbols.typed_array(scope, &name).cloned()?
+        } else {
+            self.symbols.typed_var(scope, &name).cloned()?
+        };
         for field in &fields {
             let TypeRef::Record(rec) = &ty else {
                 return None;
@@ -3184,8 +3500,31 @@ impl Analyzer {
     ///
     /// Returns the field's type when the path resolves.
     fn check_field_path(&mut self, expr: &Expr, scope: &Scope, line: u32) -> Option<TypeRef> {
-        let (name, fields) = flatten_field_path(expr)?;
-        let Some(mut ty) = self.symbols.typed_var(scope, &name).cloned() else {
+        // Check subscripts on any indexed base (`arr(i).field`) first.
+        let mut base = expr;
+        while let Expr::Field { base: inner, .. } = base {
+            base = inner;
+        }
+        if let Expr::ArrayAccess { name, indices }
+        | Expr::FnCall {
+            name,
+            args: indices,
+        } = base
+        {
+            self.check_array_use(name, indices.len(), scope, line);
+            for i in indices {
+                self.check_expr(i, scope, line);
+                self.reject_record_value(i, scope, line);
+                self.require_numeric(i, scope, line, "an array subscript");
+            }
+        }
+        let (name, is_array, fields) = flatten_field_path_kind(expr)?;
+        let declared = if is_array {
+            self.symbols.typed_array(scope, &name).cloned()
+        } else {
+            self.symbols.typed_var(scope, &name).cloned()
+        };
+        let Some(mut ty) = declared else {
             self.error_with_note(
                 line,
                 format!("'{}' is not a record variable", name),
@@ -3271,7 +3610,7 @@ impl Analyzer {
             // without consulting that, `LEN(S)` and `S = "xy"` were both
             // rejected as numeric.
             Expr::Variable(name) => Some(self.scalar_is_string(name, scope)),
-            Expr::ArrayAccess { name, .. } => Some(match self.symbols.typed_var(scope, name) {
+            Expr::ArrayAccess { name, .. } => Some(match self.symbols.typed_array(scope, name) {
                 Some(t) => matches!(t, TypeRef::FixedString(_)),
                 None => name.ends_with('$'),
             }),
@@ -3293,8 +3632,12 @@ impl Analyzer {
                 }
             }
             Expr::Field { .. } => {
-                let (name, fields) = flatten_field_path(expr)?;
-                let mut ty = self.symbols.typed_var(scope, &name).cloned()?;
+                let (name, is_array, fields) = flatten_field_path_kind(expr)?;
+                let mut ty = if is_array {
+                    self.symbols.typed_array(scope, &name).cloned()?
+                } else {
+                    self.symbols.typed_var(scope, &name).cloned()?
+                };
                 for field in &fields {
                     let TypeRef::Record(rec) = &ty else {
                         return None;
@@ -3308,10 +3651,12 @@ impl Analyzer {
                 let upper = name.to_uppercase();
                 if let Some(ty) = self.function_result(&upper) {
                     Some(matches!(ty, TypeRef::FixedString(_)))
-                } else if self.symbols.lookup_array(scope, &upper).is_some()
-                    || self.symbols.procs.contains_key(&upper)
-                    || builtin(&upper).is_some()
-                {
+                } else if self.symbols.lookup_array(scope, &upper).is_some() {
+                    Some(match self.symbols.typed_array(scope, &upper) {
+                        Some(t) => matches!(t, TypeRef::FixedString(_)),
+                        None => upper.ends_with('$'),
+                    })
+                } else if self.symbols.procs.contains_key(&upper) || builtin(&upper).is_some() {
                     Some(upper.ends_with('$'))
                 } else {
                     None
@@ -3326,7 +3671,11 @@ impl Analyzer {
     /// An array element is typed by its array's AS clause, or its name's
     /// suffix.
     fn swap_type(&self, target: &LValue, scope: &Scope) -> Option<TypeRef> {
-        let declared = self.symbols.typed_var(scope, &target.name);
+        let declared = if target.indices.is_some() {
+            self.symbols.typed_array(scope, &target.name)
+        } else {
+            self.symbols.typed_var(scope, &target.name)
+        };
         let mut ty = match (&target.indices, declared) {
             (_, Some(t)) => t.clone(),
             (Some(_), _) => suffix_type(&target.name),
@@ -3421,7 +3770,9 @@ fn lvalue_as_expr(target: &LValue) -> Expr {
     e
 }
 
-fn flatten_field_path(expr: &Expr) -> Option<(String, Vec<String>)> {
+/// Split a field-access expression into its base name, whether the base is
+/// an indexed array element, and its field path.
+fn flatten_field_path_kind(expr: &Expr) -> Option<(String, bool, Vec<String>)> {
     let mut fields = Vec::new();
     let mut cur = expr;
     loop {
@@ -3430,11 +3781,13 @@ fn flatten_field_path(expr: &Expr) -> Option<(String, Vec<String>)> {
                 fields.push(field.clone());
                 cur = base;
             }
-            // `arr(i).f` resolves against the array's element type, so the
-            // subscripts do not affect which field is named.
-            Expr::Variable(name) | Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {
+            Expr::Variable(name) => {
                 fields.reverse();
-                return Some((name.clone(), fields));
+                return Some((name.clone(), false, fields));
+            }
+            Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {
+                fields.reverse();
+                return Some((name.clone(), true, fields));
             }
             _ => return None,
         }

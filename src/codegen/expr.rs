@@ -155,14 +155,14 @@ impl FnGen<'_> {
 
     /// Result type of a field access.
     fn field_expr_type(&self, expr: &Expr) -> DataType {
-        let (name, fields) = match Self::flatten_indexed_field_path(expr) {
-            Some((n, _, f)) => (n, f),
+        let (base, fields) = match Self::flatten_indexed_field_path(expr) {
+            Some((n, _, f)) => (self.typed_array(&n), f),
             None => match Self::flatten_field_path(expr) {
-                Some(v) => v,
+                Some((n, f)) => (self.typed_var(&n), f),
                 None => return DataType::Double,
             },
         };
-        let Some(base) = self.typed_var(&name) else {
+        let Some(base) = base else {
             return DataType::Double;
         };
         match self.field_byte_offset(&base, &fields) {

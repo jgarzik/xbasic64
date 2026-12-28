@@ -154,15 +154,7 @@ impl FnGen<'_> {
                 let (loc, ty) = self.typed_storage(name).expect("guarded above");
                 if let TypeRef::Record(_) = &ty {
                     // Assigning one whole record to another copies its words.
-                    let words = self.cg.symbols.type_words(&ty);
-                    let src = match value {
-                        Expr::Variable(_) | Expr::ArrayAccess { .. } | Expr::FnCall { .. } => {
-                            self.record_addr(value)
-                        }
-                        _ => None,
-                    };
-                    let _ = words;
-                    if let Some(src) = src {
+                    if let Some(src) = self.record_addr(value) {
                         self.copy_record(loc, src, &ty);
                     }
                     return;
