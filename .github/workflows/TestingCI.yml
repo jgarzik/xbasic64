@@ -18,6 +18,10 @@ jobs:
         run: cargo build --release --verbose
       - name: Run tests
         run: cargo test --release --verbose
+      # Run unit tests in debug mode too so debug_assert! checks are exercised
+      # without paying debug codegen cost on the full integration suite.
+      - name: Run unit tests in debug mode
+        run: cargo test --lib --bins
       # The integration suite again, every program run by `xbasic64 run`
       # (compiled into memory, in the compiler's process) instead of as an
       # executable: the two must agree.

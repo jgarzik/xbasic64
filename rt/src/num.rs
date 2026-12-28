@@ -898,4 +898,43 @@ mod tests {
         }
         expect_fatal("num::tests::val_overflow_is_an_error", "?Overflow\n");
     }
+
+    #[test]
+    fn fuzz_scan_and_fmt() {
+        const ALPHABET: &[u8] = b"0123456789+-.,eEdD&hHoObBfF \t\r\n\"'xZ\0\xff";
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut buf = Vec::with_capacity(256);
+        for _ in 0..3000 {
+            let len = (next() % 96) as usize;
+            buf.clear();
+            for _ in 0..len {
+                buf.push(ALPHABET[(next() as usize) % ALPHABET.len()]);
+            }
+            let s = scan_number(&buf);
+            assert!(s.consumed <= buf.len(), "scan_number read past end");
+        }
+
+        // Long digit runs and random bit-patterns through the formatters.
+        for digits in [1usize, 17, 64, 200, 500] {
+            let long = vec![b'9'; digits];
+            let s = scan_number(&long);
+            assert!(s.consumed <= long.len());
+        }
+        for _ in 0..2000 {
+            let x = f64::from_bits(next());
+            for single in [false, true] {
+                let d = fmt_double(x, single);
+                let b = fmt_basic(x, single);
+                assert!(d.as_bytes().len() <= NumText::CAP);
+                assert!(b.as_bytes().len() <= NumText::CAP);
+            }
+        }
+    }
 }

@@ -624,4 +624,68 @@ mod tests {
         unsafe { crate::file::_rt_file_close(7) };
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "A= 1[ok] B= 2.");
     }
+
+    #[test]
+    fn fuzz_using_fields_and_renders() {
+        const ALPHABET: &[u8] = b"#.,+- $*^_!&\\01239aZ\0\xff";
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let edge_nums = [
+            0.0_f64,
+            -0.0,
+            1.0,
+            -1.0,
+            12345.6789,
+            -9876543.21,
+            1e-300,
+            -1e-300,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut out = [0u8; 2048];
+        let mut fmt = Vec::with_capacity(64);
+        let mut text = Vec::with_capacity(64);
+
+        for case in 0..2000 {
+            let len = (next() % 48) as usize;
+            fmt.clear();
+            for _ in 0..len {
+                fmt.push(ALPHABET[(next() as usize) % ALPHABET.len()]);
+            }
+            for i in 0..fmt.len() {
+                if let Some((field, end)) = field_at(&fmt, i) {
+                    assert!(end > i && end <= fmt.len(), "bad field span");
+                    match field {
+                        Field::Num(w, d, f) => {
+                            let x = if case % 2 == 0 {
+                                edge_nums[(next() as usize) % edge_nums.len()]
+                            } else {
+                                f64::from_bits(next())
+                            };
+                            let n = render_num(w, d, f, x, &mut out);
+                            assert!(n <= out.len(), "render_num overflowed buffer");
+                        }
+                        Field::Str(w) => {
+                            let slen = (next() % 40) as usize;
+                            text.clear();
+                            for _ in 0..slen {
+                                text.push((next() & 0xFF) as u8);
+                            }
+                            let n = render_str(&text, w, &mut out);
+                            assert!(n <= out.len(), "render_str overflowed buffer");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

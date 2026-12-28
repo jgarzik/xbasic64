@@ -14,6 +14,7 @@ mod data;
 mod docs;
 mod errors;
 mod file_io;
+mod fuzz;
 mod input;
 mod jit;
 mod math;

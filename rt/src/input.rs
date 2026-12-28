@@ -342,4 +342,48 @@ mod tests {
         assert_eq!(round_to_i64(1e19), i64::MIN);
         assert_eq!(round_to_i64(-9007199254740993.0), -9007199254740992);
     }
+
+    #[test]
+    fn fuzz_input_parse() {
+        const LINE_CHARS: &[u8] = b"0123456789+-.,\"' \t&HhEeDdabcXYZ\0\xff";
+        const TYPES: &[u8] = b"$ILSD";
+        let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut line = Vec::with_capacity(128);
+        let mut types = Vec::with_capacity(64);
+        let (mut starts, mut lens, mut vals) = ([0usize; 64], [0usize; 64], [0.0f64; 64]);
+
+        for _ in 0..2000 {
+            let line_len = (next() % 128) as usize;
+            line.clear();
+            for _ in 0..line_len {
+                line.push(LINE_CHARS[(next() as usize) % LINE_CHARS.len()]);
+            }
+            let nfields = 1 + (next() % 16) as usize;
+            types.clear();
+            for _ in 0..nfields {
+                types.push(TYPES[(next() as usize) % TYPES.len()]);
+            }
+            starts.fill(0);
+            lens.fill(0);
+            let res = parse(&line, &types, &mut starts, &mut lens, &mut vals);
+            if matches!(res, Parsed::Done | Parsed::Extra) {
+                for k in 0..nfields {
+                    assert!(
+                        starts[k] <= line.len() && lens[k] <= line.len() - starts[k],
+                        "input field slice out of bounds: {}..+{} > {}",
+                        starts[k],
+                        lens[k],
+                        line.len()
+                    );
+                }
+            }
+        }
+    }
 }
