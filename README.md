@@ -55,6 +55,13 @@ interpreted, and there is no bytecode.
 cargo build --release
 ```
 
+Or build and run via Docker:
+
+```bash
+docker build -t xbasic64 .
+docker run --rm -v "$PWD/examples:/work:ro" xbasic64 run /work/hello.bas
+```
+
 ### Usage
 
 ```bash

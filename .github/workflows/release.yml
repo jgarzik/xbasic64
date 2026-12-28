@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Dry-run version label (e.g. v1.2.0-rc.1); does not publish'
+        required: false
+        default: 'v1.2.0-dev.1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      is_tag: ${{ steps.resolve.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve and validate release version
+        id: resolve
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [ "v${pkg_ver}" != "${tag}" ]; then
+              echo "Tag ${tag} does not match Cargo.toml version v${pkg_ver}" >&2
+              exit 1
+            fi
+            echo "version=${tag}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || 'v1.2.0-dev.1' }}" >> "$GITHUB_OUTPUT"
+            echo "is_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.arch }}
+          cache-on-failure: true
+      - name: Build release binary (${{ matrix.arch }})
+        run: cargo build --release --locked
+      - name: Smoke test binary
+        run: |
+          ./target/release/xbasic64 --version
+          ./target/release/xbasic64 run examples/hello.bas >/dev/null
+      - name: Install rpmbuild
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+      - name: Build .tar.gz, .deb, .rpm, and SHA256SUMS (${{ matrix.arch }})
+        run: |
+          python3 scripts/package_release.py \
+            --version "${{ needs.meta.outputs.version }}" \
+            --binary target/release/xbasic64 \
+            --arch "${{ matrix.arch }}" \
+            --out-dir "dist-${{ matrix.arch }}"
+          ls -lh "dist-${{ matrix.arch }}"
+      - name: Verify .deb install and .rpm metadata (${{ matrix.arch }})
+        run: |
+          sudo dpkg -i "dist-${{ matrix.arch }}"/*.deb
+          /usr/bin/xbasic64 --version
+          /usr/bin/xbasic64 run examples/hello.bas >/dev/null
+          sudo dpkg -r xbasic64
+          rpm -qpi "dist-${{ matrix.arch }}"/*.rpm
+          rpm -qpl "dist-${{ matrix.arch }}"/*.rpm
+          (cd "dist-${{ matrix.arch }}" && sha256sum -c SHA256SUMS)
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: xbasic64-linux-${{ matrix.arch }}
+          path: target/release/xbasic64
+          retention-days: 1
+      - name: Upload release packages (${{ matrix.arch }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            dist-${{ matrix.arch }}/*.tar.gz
+            dist-${{ matrix.arch }}/*.deb
+            dist-${{ matrix.arch }}/*.rpm
+          retention-days: 7
+
+  docker:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download x86_64 binary artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: xbasic64-linux-x86_64
+          path: docker-ctx
+      - name: Stage Docker release context
+        run: |
+          chmod 0755 docker-ctx/xbasic64
+          cp LICENSE README.md LANGREF.md docker-ctx/
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GitHub Container Registry
+        if: needs.meta.outputs.is_tag == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract Docker metadata
+        id: docker_meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/xbasic64
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+      - name: Build and smoke-test Docker image locally
+        uses: docker/build-push-action@v7
+        with:
+          context: docker-ctx
+          file: packaging/Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: xbasic64:smoke
+      - name: Smoke test Docker image
+        run: |
+          docker run --rm xbasic64:smoke --version
+          docker run --rm -v "$PWD/examples:/work:ro" xbasic64:smoke run /work/hello.bas >/dev/null
+      - name: Push Docker image to GHCR
+        id: push
+        if: needs.meta.outputs.is_tag == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: docker-ctx
+          file: packaging/Dockerfile.release
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+      - name: Attest Docker image build provenance
+        if: needs.meta.outputs.is_tag == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/xbasic64
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  publish:
+    needs: [meta, build, docker]
+    if: needs.meta.outputs.is_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Write combined SHA256SUMS
+        run: |
+          (cd dist && sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Attest build provenance for release packages
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/SHA256SUMS
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            extra_flags=()
+            if [[ "$TAG" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* \
+              --title "xbasic64 $TAG" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi

@@ -23,7 +23,7 @@ use std::process::Command;
 
 /// BASIC native-code compiler
 #[derive(Parser)]
-#[command(name = "xbasic64")]
+#[command(name = "xbasic64", version)]
 #[command(about = "Compiles 1980s-era BASIC programs to native executables")]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Args {
