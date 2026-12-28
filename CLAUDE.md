@@ -87,7 +87,7 @@ through `rt/src/sys.rs`, where everything OS-specific lives (the standard
 streams, errno, 64-bit seeks, locking, the clock). One module per area:
 `error` (messages, trapping state, `_rt_error`), `num` (number formatting and
 reading), `string`, `data`, `file` (files and the console as file 0), `input`,
-`using`, `math`, `print`. Helpers are defined with `export!` under the names
+`using`, `math`, `os` (filesystem, env, shell, sleep, `COMMAND$`), `print`. Helpers are defined with `export!` under the names
 and signatures `rtsig.rs` lists. Its unit tests run with std (`cargo test`
 covers `[lib]`, `[[bin]]`, and integration tests). In the runtime:
 
@@ -117,7 +117,7 @@ Integration tests organized by feature area:
 - `codegen/` - Assertions on the Cranelift IR the compiler generates (through
   `common::compile_to_clif()`), and behavioural tests of code paths
   with special cases: constant divisors, scalars in SSA values, huge functions
-- Feature modules: `arithmetic/`, `arrays/`, `control/`, `data/`, `errors/`, `file_io/`, `input/`, `math/`, `print/`, `procedures/`, `strings/`, `types/`, `variables/`
+- Feature modules: `arithmetic/`, `arrays/`, `control/`, `corpus/`, `data/`, `errors/`, `file_io/`, `fuzz/`, `input/`, `math/`, `print/`, `procedures/`, `strings/`, `types/`, `variables/`
 
 ### Key Design Decisions
 
@@ -136,9 +136,10 @@ Integration tests organized by feature area:
   value lives across a statement, since one defined in a statement would not
   dominate the statements GOTO can reach
 - **Clean loops read array descriptors once** (`codegen/hoist.rs`): a loop
-  nothing in which can change one -- no DIM/REDIM/ERASE, call, GOSUB/RETURN,
-  branched-to label, nor ON ERROR anywhere -- reads each array's pointer,
-  counts and lower bounds into `Variable`s before its head
+  nothing in which can change one -- no DIM/REDIM/ERASE/CLEAR, call,
+  GOSUB/RETURN, branched-to label, nor ON ERROR anywhere -- reads each array's
+  pointer, counts and lower bounds into `Variable`s before its head (programs
+  using `CLEAR` also keep module scalars in memory)
 - **Huge functions are compiled cheaply**: past `HUGE_FUNCTION_BLOCKS` (20,000)
   a function gets no optimizer and the single-pass register allocator, since
   the backtracking one is superlinear with SSA values live across it; that
@@ -174,8 +175,8 @@ Integration tests organized by feature area:
 - **Runtime checks on by default**: subscripts, division by zero, overflow
   and the rest; `--unsafe` removes them, and is refused with ON ERROR
 - **Unsupported GW-BASIC names are refused, not ignored**: an unrecognised name
-  is otherwise just a new variable, so `UNSUPPORTED` in `sema.rs` names the
-  keywords this compiler does not provide and why
+  is otherwise just a new variable, so `UNSUPPORTED` in `src/sema/mod.rs` names
+  the keywords this compiler does not provide and why
 - **String builtins returning a static buffer must copy**: two calls in one
   expression would otherwise alias, which is why `_rt_str`, `_rt_chr`, `_rt_hex`,
   `_rt_oct` and `_rt_mk` end in `_rt_strdup`
@@ -217,7 +218,10 @@ See [LANGREF.md](LANGREF.md) for the supported BASIC dialect. Key points:
 - Types: INTEGER (`%`), LONG (`&`), SINGLE (`!`), DOUBLE (`#`), STRING (`$`)
 - Control flow: IF/THEN/ELSE, FOR/NEXT, WHILE/WEND, DO/LOOP, SELECT CASE, GOTO/GOSUB
 - Procedures: SUB and FUNCTION with recursion; arguments by reference unless BYVAL
-- File I/O: OPEN FOR INPUT/OUTPUT/APPEND/RANDOM, PRINT #, INPUT #, LINE INPUT #,
-  FIELD/GET/PUT, CLOSE
+- File I/O: `OPEN FOR INPUT/OUTPUT/APPEND/RANDOM/BINARY`, `PRINT #`, `INPUT #`,
+  `LINE INPUT #`, `FIELD`/`LSET`/`RSET`, `GET`/`PUT` (buffer & packed record),
+  `SEEK`, `FREEFILE`, `CLOSE`
+- OS & CLI: `KILL`, `NAME`, `MKDIR`, `RMDIR`, `CHDIR`, `ENVIRON`/`ENVIRON$`,
+  `SHELL`, `SLEEP`, `COMMAND$`, `CLEAR`
 - String indexing is 1-based (MID$, INSTR); array subscripts start at 0 by
   default, at `OPTION BASE`'s value if set, or at `lo` in `DIM A(lo TO hi)`

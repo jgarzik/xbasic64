@@ -23,7 +23,9 @@ This document describes the BASIC dialect supported by xbasic64, a native code c
 
 ### Character Set
 
-Programs are ASCII text. UTF-8 input is accepted but only ASCII characters are recognized in code.
+Programs are ASCII text. UTF-8 input is accepted, and a trailing DOS `Ctrl-Z`
+(`0x1A`) marks end of file, as in vintage MS-DOS `.BAS` listings. Only ASCII
+characters are recognized in code.
 
 ### Comments
 
@@ -113,10 +115,17 @@ Variable and procedure names:
 A dotted name is a field of a record instead when the part before the first
 dot is a record variable: with `DIM P AS Point`, `P.X` is the field `X` of `P`.
 
-Keywords are words of their own. GW-BASIC's cruncher works the same way: a
-keyword immediately followed by a letter, digit or dot is part of a longer name,
-so `FORI=1TO9` is not a `FOR` loop -- it is an assignment to `FORI` followed by
-`TO9`, and refused.
+Keywords are words of their own. A keyword immediately followed by a letter,
+digit or dot is part of a longer name, so `FORI=1TO9` is not a `FOR` loop --
+it is an assignment to `FORI`. Two vintage exceptions are accepted so classic
+listings compile untouched:
+
+- File-channel keywords immediately before `#` (`PRINT#1`, `INPUT#1`,
+  `WRITE#1`, `CLOSE#1`, `GET#1`, `PUT#1`, `FIELD#1`, `LOCK#1`, `UNLOCK#1`,
+  `SEEK#1`, `WIDTH#1`, `AS#1`) keep `#` as the file-number prefix.
+- Expression-following keywords glued directly after a numeric literal with no
+  whitespace (`1TOQ1`, `1ANDC1`, `1STEP-1`, `1ELSE`) split off the keyword
+  without affecting ordinary identifiers like `TOTAL` or `ANDY`.
 
 ### Literals
 
@@ -770,7 +779,9 @@ LOOP UNTIL X >= 100
 
 ### GOTO
 
-Unconditional jump to line number or label:
+Unconditional jump to line number or label (the classic spaced spelling `GO TO`
+is also accepted, including in `IF ... GO TO`, `ON ... GO TO`, and
+`ON ERROR GO TO`):
 
 ```basic
 10 PRINT "Loop"
@@ -785,7 +796,8 @@ is one list for the whole program.
 
 ### GOSUB / RETURN
 
-Call subroutine and return:
+Call subroutine and return (the classic spaced spelling `GO SUB` is also
+accepted, including in `ON ... GO SUB`):
 
 ```basic
 GOSUB 1000
@@ -999,11 +1011,63 @@ line.
 
 ### CLS
 
-Clear screen:
+Clear the screen. An optional screen-mode argument (`0`, `1`, or `2`) is
+accepted for classic compatibility; values outside `0..2` raise
+`Illegal function call`:
 
 ```basic
 CLS
+CLS 0
 ```
+
+### CLEAR
+
+At module level, reset all module variables, records, and arrays to zero/empty
+(freeing owned strings and array storage), close all open files, reset the
+`GOSUB` stack, and `RESTORE` `DATA`:
+
+```basic
+CLEAR
+CLEAR , 2000, 1024    ' optional legacy memory/stack args are ignored
+```
+
+`CLEAR` is rejected inside `SUB` and `FUNCTION` bodies at compile time, and
+raises `Duplicate definition` (10) if called from an `ON ERROR` handler while
+an active procedure call holds a module array element by reference.
+
+### System and filesystem statements
+
+Portable QuickBASIC OS, filesystem, environment, and shell statements:
+
+```basic
+MKDIR "work"
+CHDIR "work"
+OPEN "a.txt" FOR OUTPUT AS #1
+PRINT #1, "hi"
+CLOSE #1
+NAME "a.txt" AS "b.txt"
+KILL "b.txt"
+CHDIR ".."
+RMDIR "work"
+ENVIRON "DEMO_KEY=ok"
+PRINT ENVIRON$("DEMO_KEY")
+ENVIRON "DEMO_KEY="
+SHELL "echo ok"
+SLEEP 0
+```
+
+- `KILL path$` deletes a file (`File not found` 53, `Bad file name` 64,
+  `Permission denied` 70).
+- `NAME old$ AS new$` renames a file (`File already exists` 58 if `new$`
+  exists; `Path not found` 76 if `new$`'s parent directory does not exist).
+- `MKDIR path$`, `RMDIR path$`, and `CHDIR path$` create, remove, or enter a
+  directory.
+- `ENVIRON "KEY=VALUE"` sets an environment variable; `ENVIRON "KEY="` unsets
+  it.
+- `SHELL [cmd$]` flushes output and runs `cmd$` (or the platform shell when
+  omitted).
+- `SLEEP [secs]` pauses for `secs` whole seconds, or waits for a line of input
+  (discarding through newline) when omitted or `0`.
 
 ### BEEP, ERASE and SYSTEM
 
@@ -1046,6 +1110,7 @@ CLS
 LOCATE 5, 10          ' Row 5, column 10; both count from 1
 LOCATE 3              ' Row only; the column is left alone
 LOCATE , 20           ' Column only
+LOCATE , , 0          ' Cursor visibility/scanline args accepted and ignored
 COLOR 14, 1           ' Bright yellow on blue
 COLOR 7               ' Foreground only
 PRINT "positioned"
@@ -1057,8 +1122,11 @@ the same colour blinking. A background is 0-15. GW-BASIC's third `COLOR`
 argument sets the border, which a terminal has no equivalent for, and is
 refused rather than ignored.
 
-An omitted argument leaves that setting as it was, for both statements. A
-value out of range, or a row or column below 1, is `Illegal function call`.
+An omitted argument leaves that setting as it was, for both statements.
+`LOCATE` accepts up to three additional optional cursor-shape arguments
+(`LOCATE [row][, [col][, [cursor][, [start][, stop]]]]`), evaluated and
+ignored on a terminal. A value out of range, or a row or column below 1, is
+`Illegal function call`.
 
 `POS(0)` gives the column the next character will be written to, counting from 1:
 
@@ -1121,11 +1189,18 @@ DO
     IF Done THEN EXIT DO
 LOOP
 
+WHILE Running
+    IF Done THEN EXIT WHILE
+WEND
+
 SUB Check(N)
     IF N = 0 THEN EXIT SUB
     PRINT N
 END SUB
 ```
+
+`EXIT WHILE` leaves the enclosing `WHILE ... WEND` loop (even across an inner
+`DO ... LOOP`) and is rejected outside a `WHILE`.
 
 ### REDIM
 
@@ -1317,7 +1392,9 @@ nobody to ask, so it takes the clock.
 
 | Function              | Description                                    |
 |-----------------------|------------------------------------------------|
-| `LEN(s$)`             | Length of string                               |
+| `LEN(s$)`             | Length of string (or packed byte size of a variable or `TYPE` record) |
+| `COMMAND$`            | Command-line arguments after the program name, space-joined, case-preserved |
+| `ENVIRON$(name$)`     | Value of environment variable `name$` (`""` if unset) |
 | `DATE$`               | Current date, as `MM-DD-YYYY`                  |
 | `TIME$`               | Current time, as `HH:MM:SS`                    |
 | `LEFT$(s$, n)`        | Leftmost n characters                          |
@@ -1394,7 +1471,9 @@ the source file's line.
 | `UBOUND(a[,d])` | Highest subscript, of dimension d (default 1) |
 | `EOF(n)`      | True once file n has been read to the end      |
 | `LOF(n)`      | Length of file n in bytes                      |
-| `LOC(n)`      | Last record used, or the sequential position   |
+| `LOC(n)`      | Last record (`RANDOM`), byte offset (`BINARY`), or 128-byte block |
+| `SEEK(n)`     | Next 1-based record (`RANDOM`) or 1-based byte offset (`BINARY`/seq) |
+| `FREEFILE`    | Lowest unused file number (`1..15`; raises 67 when all 15 are open) |
 | `TAB(n)`      | In PRINT: advance to column n                  |
 | `SPC(n)`      | In PRINT: emit n spaces                        |
 
@@ -1427,29 +1506,36 @@ at run time otherwise.
 
 ## File I/O
 
-Files come in two flavours: **sequential**, read and written a line at a time,
-and **random**, read and written a fixed-length record at a time.
+Files come in three flavours: **sequential** (read and written a line at a
+time), **random** (fixed-length records), and **binary** (byte-addressed
+reads and writes).
 
 ### Opening Files
 
 ```basic
-OPEN "filename.txt" FOR INPUT AS #1    ' Read mode
-OPEN "filename.txt" FOR OUTPUT AS #1   ' Write mode (truncate)
-OPEN "filename.txt" FOR APPEND AS #1   ' Write mode (append)
-OPEN "data.dat" FOR RANDOM AS #1 LEN = 64   ' Fixed-length records
+OPEN "filename.txt" FOR INPUT AS #1          ' Read mode
+OPEN "filename.txt" FOR OUTPUT AS #1         ' Write mode (truncate)
+OPEN "filename.txt" FOR APPEND AS #1         ' Write mode (append)
+OPEN "data.dat" FOR RANDOM AS #1 LEN = 64    ' Fixed-length records
+OPEN "data.dat" AS #1 LEN = 64               ' Omitting FOR defaults to RANDOM
+OPEN "raw.bin" FOR BINARY AS #1              ' Byte-addressed read/write
 ```
 
-GW-BASIC's short form takes the mode as a letter -- `"O"`, `"I"`, `"A"` or
-`"R"` -- then the file number and the name, and for `"R"` the record length:
+GW-BASIC's short form takes the mode as a letter -- `"O"`, `"I"`, `"A"`,
+`"R"`, or `"B"` -- then the file number and the name, and for `"R"` the record
+length:
 
 ```basic
 OPEN "O", #1, "filename.txt"           ' FOR OUTPUT AS #1
 OPEN "R", #2, "data.dat", 64           ' FOR RANDOM AS #2 LEN = 64
+OPEN "B", #3, "raw.bin"                ' FOR BINARY AS #3
 ```
 
 The `#` before a file number is optional in `OPEN`, `CLOSE`, `FIELD`, `GET`,
-`PUT`, `LOCK` and `UNLOCK` (`OPEN "f" FOR INPUT AS 1`, `CLOSE 1`), as in
-GW-BASIC. `PRINT #` and the other reading and writing statements need it.
+`PUT`, `SEEK`, `LOCK` and `UNLOCK` (`OPEN "f" FOR INPUT AS 1`, `CLOSE 1`), as
+in GW-BASIC. `PRINT #` and the other reading and writing statements need it.
+`FREEFILE` returns the lowest unused slot from 1 to 15 (or raises
+`Too many files` 67 when all 15 are open).
 
 `FOR RANDOM` opens for reading *and* writing, and creates the file when it
 does not exist. `LEN =` gives the record length in bytes; without it the record
@@ -1560,12 +1646,17 @@ Every field variable is a **window onto the record buffer**, not a copy of it.
 write through the window, so `PUT` emits what they wrote. A field variable's
 length is its declared width and never changes.
 
-The fields must fit inside the record; asking for more is a `FIELD overflow`.
+`FIELD` targets must be variable-length string variables (`$`, `DEFSTR`, or
+`DIM ... AS STRING`); fixed-length `AS STRING * n` variables and `TYPE` fields
+are refused. The fields must fit inside the record; asking for more is a
+`FIELD overflow`.
 
 ### LSET and RSET
 
-`LSET` and `RSET` overwrite a field in place, padding with spaces to the
-field's width. A value too long is truncated on the right:
+`LSET` and `RSET` overwrite a string target in place, padding with spaces to
+its width (accepting both variable-length `FIELD` strings and fixed-length
+`AS STRING * n` variables or fields). A value too long is truncated on the
+right:
 
 ```basic
 LSET Name$ = "Alice"      ' "Alice" followed by 15 spaces
@@ -1576,17 +1667,42 @@ Ordinary assignment does *not* do this. `Name$ = "Alice"` makes `Name$` an
 ordinary 5-character string and severs its link to the record buffer, which is
 exactly why `LSET` exists.
 
-### GET and PUT
+### GET, PUT and SEEK
 
 ```basic
-PUT #1, 3         ' write the buffer as record 3
-GET #1, 3         ' read record 3 into the buffer
+PUT #1, 3         ' write the FIELD buffer as record 3
+GET #1, 3         ' read record 3 into the FIELD buffer
 PUT #1            ' write the record after the last one touched
 GET #1            ' read the record after the last one touched
+SEEK #1, 1        ' position at 1-based record (RANDOM) or byte (BINARY)
 ```
 
-Records are numbered from 1. Reading past the end of the file gives a
-zero-filled record rather than the previous one. A record buffer starts out
+In both `RANDOM` and `BINARY` modes, `GET` and `PUT` also accept a variable or
+`TYPE` record directly (`GET #n, [pos], var`, `PUT #n, [pos], var`), using
+QuickBASIC's packed little-endian binary layout (`INTEGER` = 2 bytes,
+`LONG` = 4, `SINGLE` = 4, `DOUBLE` = 8, `STRING * n` = `n`, `TYPE` = packed
+sum of fields). For a variable-length string in `BINARY` mode, `GET` and `PUT`
+read or write `LEN(s$)` bytes. `LEN(var)` returns the packed byte size of any
+numeric variable or `TYPE` record, usable in `OPEN ... LEN = LEN(rec)`:
+
+```basic
+TYPE Rec
+    Id AS LONG
+    Label AS STRING * 8
+END TYPE
+DIM R AS Rec
+R.Id = 7: R.Label = "item"
+OPEN "rec.dat" AS #1 LEN = LEN(R)
+PUT #1, 1, R
+SEEK #1, 1
+GET #1, , R
+CLOSE #1
+KILL "rec.dat"
+```
+
+Records (in `RANDOM` mode) and byte offsets (in `BINARY` mode) are numbered
+from 1. `SEEK(n)` returns the next 1-based record or byte position. Reading
+past end of file zero-fills the remaining bytes. A `FIELD` buffer starts out
 blank, so a field never written reads as spaces.
 
 ### Numbers in Records
@@ -1613,8 +1729,9 @@ than an error.
 
 ### LOC
 
-`LOC(n)` is the last record read or written on a random file. On a sequential
-file it is the position in 128-byte blocks, as in GW-BASIC.
+`LOC(n)` is the last record read or written on a `RANDOM` file, the current
+byte offset on a `BINARY` file, and the position in 128-byte blocks on a
+sequential file.
 
 ### LOCK and UNLOCK
 
@@ -1817,13 +1934,15 @@ The message names the fault, and each carries GW-BASIC's number for it:
 | 50  | `FIELD overflow`         | `FIELD` widths exceeding the record length   |
 | 52  | `Bad file number`        | A file number outside 1 to 15, or not open   |
 | 53  | `File not found`         | Opening a file for `INPUT` that is not there |
-| 54  | `Bad file mode`          | Writing a file opened for reading, reading one opened for writing, or `FIELD`, `GET` or `PUT` on a non-random file |
+| 54  | `Bad file mode`          | Writing a file opened for reading, reading one opened for writing, or `FIELD`, `GET` or `PUT` on an incompatible mode |
 | 55  | `File already open`      | `OPEN` on a file number already in use       |
+| 58  | `File already exists`    | `NAME` when the destination already exists   |
 | 62  | `Input past end of file` | Reading past the end of an input file        |
-| 64  | `Bad file name`          | `OPEN` of an empty or malformed name         |
+| 64  | `Bad file name`          | `OPEN`, `KILL`, `NAME`, or directory op on an empty or malformed name |
+| 67  | `Too many files`         | `FREEFILE` when all 15 file slots are open   |
 | 70  | `Permission denied`      | A file the program may not open that way, or a `LOCK` someone else holds |
-| 75  | `Path/File access error` | Any other `OPEN` failure, such as a directory |
-| 76  | `Path not found`         | Creating a file in a directory that is not there |
+| 75  | `Path/File access error` | Any other file or write/flush failure, such as opening a directory |
+| 76  | `Path not found`         | Creating or renaming into a directory that does not exist |
 
 ### ERROR
 
@@ -1873,75 +1992,6 @@ written. Programs using them are refused today.
 - **Operating system** -- `FILES`
 - **Sound and printer** -- `SOUND`, `PLAY`, `LPRINT`, `LPOS`, `LCOPY`
 - **Odds and ends** -- `INPUT$`, `FILEATTR`
-
-### System, Filesystem, and CLI Builtins
-
-xbasic64 provides QuickBASIC's portable OS, filesystem, environment, and CLI
-statements and functions:
-
-- `KILL path$` -- delete a file (trappable: 53 File not found, 64 Bad file name, 70 Permission denied)
-- `NAME old$ AS new$` -- rename a file (58 File already exists if `new$` exists)
-- `MKDIR path$`, `RMDIR path$`, `CHDIR path$` -- create, remove, or enter a directory
-- `ENVIRON "KEY=VALUE"` / `ENVIRON "KEY="` -- set or unset an environment variable
-- `ENVIRON$(name$)` -- read an environment variable (`""` if unset)
-- `SHELL [cmd$]` -- flush output and execute a command via the platform shell
-- `SLEEP [secs]` -- pause for `secs` whole seconds, or wait for input when omitted/0
-- `COMMAND$` -- command-line arguments after the program name, space-joined, case-preserved (`./prog arg1 arg2` or `xbasic64 run prog.bas -- arg1 arg2`)
-- `FREEFILE` -- lowest unused file number (`1..15`; raises 67 Too many files when full)
-
-### Binary and Record File I/O
-
-In addition to sequential files and GW-BASIC `FIELD` random files, xbasic64
-supports QuickBASIC binary and direct-variable I/O:
-
-- `OPEN file$ FOR BINARY AS #n` (or `OPEN "B", #n, file$`) -- byte-addressed read/write mode
-- `OPEN file$ AS #n [LEN = r]` -- omitting `FOR mode` defaults to `FOR RANDOM`
-- `SEEK #n, pos` and `SEEK(n)` -- set/query the next 1-based record (`RANDOM`) or 1-based byte offset (`BINARY`/sequential)
-- `GET #n, [pos], var` and `PUT #n, [pos], var` -- direct little-endian packed serialization (`INTEGER`=2, `LONG`=4, `SINGLE`=4, `DOUBLE`=8, `STRING * n`=n, `TYPE`=packed sum of fields; variable-length strings read/write `LEN(s$)` bytes)
-- `LEN(var)` -- returns the packed byte size of numeric variables and `TYPE` records (usable in `OPEN ... LEN = LEN(rec)`)
-- `FIELD` accepts variable-length string variables (`$`, `DEFSTR`, `AS STRING`); `LSET` and `RSET` accept both variable-length and fixed-length (`AS STRING * n`) strings
-
-```basic
-TYPE Rec
-    Id AS LONG
-    Label AS STRING * 8
-END TYPE
-DIM R AS Rec
-R.Id = 7: R.Label = "item"
-OPEN "rec.dat" AS #1 LEN = LEN(R)
-PUT #1, 1, R
-SEEK #1, 1
-GET #1, , R
-CLOSE #1
-KILL "rec.dat"
-```
-
-```basic
-' Example: environment, command-line arguments, and FREEFILE
-ENVIRON "DEMO_KEY=ok"
-PRINT ENVIRON$("DEMO_KEY")
-PRINT COMMAND$
-F = FREEFILE
-OPEN "tmp.txt" FOR OUTPUT AS #F
-PRINT #F, "hello"
-CLOSE #F
-KILL "tmp.txt"
-```
-
-### Classic 1970s/1980s Compatibility Forms
-
-To run vintage listings (e.g., David Ahl's *101 BASIC Computer Games*,
-GW-BASIC, Color BASIC) with minimal edits, xbasic64 also accepts:
-
-- `GO TO` and `GO SUB` (spaced spellings of `GOTO` and `GOSUB`, including in
-  `IF ... GO TO`, `ON ... GO TO/GO SUB`, and `ON ERROR GO TO`)
-- `CLEAR [, [mem][, stack]]` -- at module level, frees and zeroes all module
-  variables, records, and arrays, closes all open files, and `RESTORE`s `DATA`.
-  Optional memory/stack numeric arguments are evaluated and ignored.
-- `CLS [0|1|2]` -- optional screen-mode argument accepted (`0`..`2`).
-- `LOCATE [row][, [col][, [cursor][, [start][, stop]]]]` -- optional 3rd..5th
-  cursor-shape arguments accepted and ignored.
-- `EXIT WHILE` -- exits the enclosing `WHILE ... WEND` loop.
 
 ### Out of scope
 

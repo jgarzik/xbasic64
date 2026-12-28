@@ -34,9 +34,11 @@ interpreted, and there is no bytecode.
 - Procedures: `SUB` and `FUNCTION` with recursion; `DEF FN` for one-liners
 - Arrays with `REDIM`, `REDIM PRESERVE`, `OPTION BASE`, and `LBOUND`/`UBOUND`
 - User-defined record types with `TYPE`, including nesting and arrays of records
-- File I/O: sequential reading and writing, with `EOF` and `LOF`; random-access
-  records with `FIELD`, `LSET`/`RSET`, `GET`/`PUT`, `LOCK` and the `MKI$`/`CVI`
-  conversion family
+- File I/O: sequential, random-access (`FIELD`, `LSET`/`RSET`, `GET`/`PUT`,
+  `LOCK`, `MKI$`/`CVI`), and `BINARY` byte-addressed files with `SEEK`,
+  packed `TYPE` record `GET`/`PUT`, `EOF`, `LOF`, `LOC`, and `FREEFILE`
+- OS and CLI builtins: `KILL`, `NAME`, `MKDIR`/`RMDIR`/`CHDIR`,
+  `ENVIRON`/`ENVIRON$`, `SHELL`, `SLEEP`, and `COMMAND$`
 - `DATA`/`READ`/`RESTORE` for inline data
 - Formatted output with `PRINT USING`
 - Runtime checks for out-of-range subscripts, division by zero and arithmetic
