@@ -1360,6 +1360,22 @@ PRINT "["; Fld; "]";
 GET #3, 2
 PRINT "["; Fld; "]"
 CLOSE #3
+
+' Unaligned packed TYPE fields (INTEGER at 0, DOUBLE at 2, STRING*3 at 10, LONG at 13).
+TYPE PackedUnaligned
+    A AS INTEGER
+    B AS DOUBLE
+    C AS STRING * 3
+    D AS LONG
+END TYPE
+DIM U1 AS PackedUnaligned
+DIM U2 AS PackedUnaligned
+U1.A = -123: U1.B = 3.125: U1.C = "XYZ": U1.D = 400000
+OPEN "unaligned.dat" FOR BINARY AS #4
+PUT #4, 1, U1
+GET #4, 1, U2
+CLOSE #4
+PRINT LEN(U1); U2.A; U2.B; U2.C; U2.D
 "#,
         |_| Ok(()),
     )
@@ -1374,6 +1390,7 @@ CLOSE #3
             "bin_pos 13  12  12",
             "12345 -987654 Hello!|Hel",
             "[AB    ][    XY]",
+            "17 -123  3.125 XYZ 400000",
         ]
     );
 }

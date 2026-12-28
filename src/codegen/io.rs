@@ -562,7 +562,9 @@ impl FnGen<'_> {
     /// Pack a `TYPE` record from `src` into contiguous little-endian bytes at
     /// `buf_ptr + *off`.
     fn pack_record(&mut self, src: Loc, ty: &TypeRef, buf_ptr: Value, off: &mut i32) {
-        let flags = MemFlagsData::trusted();
+        // Packed fields can land at unaligned byte offsets (e.g. a DOUBLE
+        // after an INTEGER), so do not mark these accesses aligned.
+        let flags = MemFlagsData::new().with_notrap();
         match ty {
             TypeRef::Integer => {
                 let v = self.load_val(DataType::Integer, src).num();
@@ -614,7 +616,8 @@ impl FnGen<'_> {
     /// Unpack contiguous little-endian bytes at `buf_ptr + *off` into a `TYPE`
     /// record at `dst`.
     fn unpack_record(&mut self, dst: Loc, ty: &TypeRef, buf_ptr: Value, off: &mut i32) {
-        let flags = MemFlagsData::trusted();
+        // Packed fields can land at unaligned byte offsets; keep notrap only.
+        let flags = MemFlagsData::new().with_notrap();
         match ty {
             TypeRef::Integer => {
                 let v = self.b.ins().sload16(types::I32, flags, buf_ptr, *off);

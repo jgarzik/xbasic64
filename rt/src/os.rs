@@ -73,14 +73,16 @@ export! {
         }
         let count = a.argc as usize;
         let mut total = 0usize;
+        let mut first = true;
         for i in 1..count {
             let arg = unsafe { *a.argv.add(i) };
             if arg.is_null() {
                 continue;
             }
-            if i > 1 {
+            if !first {
                 total = total.saturating_add(1);
             }
+            first = false;
             total = total.saturating_add(unsafe { cstr_len(arg) });
         }
         let dst = alloc_str(total);
@@ -88,15 +90,17 @@ export! {
             return Str::EMPTY;
         }
         let mut off = 0usize;
+        let mut first = true;
         for i in 1..count {
             let arg = unsafe { *a.argv.add(i) };
             if arg.is_null() {
                 continue;
             }
-            if i > 1 {
+            if !first {
                 unsafe { *dst.add(off) = b' ' };
                 off += 1;
             }
+            first = false;
             let len = unsafe { cstr_len(arg) };
             if len > 0 {
                 unsafe { core::ptr::copy_nonoverlapping(arg.cast::<u8>(), dst.add(off), len) };

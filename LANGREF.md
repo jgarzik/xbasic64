@@ -1928,6 +1928,21 @@ CLOSE #F
 KILL "tmp.txt"
 ```
 
+### Classic 1970s/1980s Compatibility Forms
+
+To run vintage listings (e.g., David Ahl's *101 BASIC Computer Games*,
+GW-BASIC, Color BASIC) with minimal edits, xbasic64 also accepts:
+
+- `GO TO` and `GO SUB` (spaced spellings of `GOTO` and `GOSUB`, including in
+  `IF ... GO TO`, `ON ... GO TO/GO SUB`, and `ON ERROR GO TO`)
+- `CLEAR [, [mem][, stack]]` -- at module level, frees and zeroes all module
+  variables, records, and arrays, closes all open files, and `RESTORE`s `DATA`.
+  Optional memory/stack numeric arguments are evaluated and ignored.
+- `CLS [0|1|2]` -- optional screen-mode argument accepted (`0`..`2`).
+- `LOCATE [row][, [col][, [cursor][, [start][, stop]]]]` -- optional 3rd..5th
+  cursor-shape arguments accepted and ignored.
+- `EXIT WHILE` -- exits the enclosing `WHILE ... WEND` loop.
+
 ### Out of scope
 
 **Graphics** -- `SCREEN`, `PSET`, `PRESET`, `LINE` in its graphics form,
@@ -1943,21 +1958,6 @@ the worst outcome available, so these are refused rather than emulated.
 **Commands to the interpreter** -- `RUN`, `LIST`, `LOAD`, `SAVE`, `MERGE`,
 `NEW`, `EDIT`, `RENUM`, `AUTO`, `CONT`, `DELETE`, `LLIST`, `TRON`, `TROFF`.
 These operate on program text that a compiled program no longer has.
-
-### Classic 1970s/1980s Compatibility Forms
-
-To run vintage listings (e.g., David Ahl's *101 BASIC Computer Games*,
-GW-BASIC, Color BASIC) with minimal edits, xbasic64 also accepts:
-
-- `GO TO` and `GO SUB` (spaced spellings of `GOTO` and `GOSUB`, including in
-  `IF ... GO TO`, `ON ... GO TO/GO SUB`, and `ON ERROR GO TO`)
-- `CLEAR [, [mem][, stack]]` -- at module level, frees and zeroes all module
-  variables, records, and arrays, closes all open files, and `RESTORE`s `DATA`.
-  Optional memory/stack numeric arguments are evaluated and ignored.
-- `CLS [0|1|2]` -- optional screen-mode argument accepted (`0`..`2`).
-- `LOCATE [row][, [col][, [cursor][, [start][, stop]]]]` -- optional 3rd..5th
-  cursor-shape arguments accepted and ignored.
-- `EXIT WHILE` -- exits the enclosing `WHILE ... WEND` loop.
 
 **Program chaining** -- `CHAIN` and `COMMON` need separate compilation.
 
