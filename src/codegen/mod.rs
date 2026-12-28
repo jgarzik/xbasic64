@@ -644,18 +644,22 @@ impl CodeGen {
     /// Declare `main`, every procedure and the handler, so that any function
     /// may call any other whatever order they are compiled in.
     fn declare_procedures(&mut self, program: &Program) -> Result<(), String> {
-        let mut sig = Signature::new(self.call_conv);
-        sig.returns.push(AbiParam::new(types::I32));
+        let mut main_sig = Signature::new(self.call_conv);
+        main_sig.params.push(AbiParam::new(types::I32));
+        main_sig.params.push(AbiParam::new(types::I64));
+        main_sig.returns.push(AbiParam::new(types::I32));
         let id = self
             .module
-            .declare_function("main", Linkage::Export, &sig)
+            .declare_function("main", Linkage::Export, &main_sig)
             .map_err(|e| e.to_string())?;
         self.funcs.insert("main".to_string(), id);
 
         if self.traps {
+            let mut handler_sig = Signature::new(self.call_conv);
+            handler_sig.returns.push(AbiParam::new(types::I32));
             let id = self
                 .module
-                .declare_function("_err_handler_fn", Linkage::Local, &sig)
+                .declare_function("_err_handler_fn", Linkage::Local, &handler_sig)
                 .map_err(|e| e.to_string())?;
             self.funcs.insert("_err_handler_fn".to_string(), id);
         }

@@ -86,6 +86,7 @@ const fn noreturn(mut helper: RtHelper) -> RtHelper {
 /// Every helper generated code may call, by name.
 pub static HELPERS: &[RtHelper] = &[
     // Program lifetime and errors
+    h("_rt_set_args", &[I64, I64], &[]),
     h("_rt_platform_init", &[], &[]),
     noreturn(h("_rt_end", &[], &[])),
     noreturn(h("_rt_stop", &[I64], &[])),
@@ -135,6 +136,7 @@ pub static HELPERS: &[RtHelper] = &[
     fallible(h("_rt_file_open_random", &[I64, I64, I64, I64], &[])),
     h("_rt_file_close", &[I64], &[]),
     h("_rt_file_close_all", &[], &[]),
+    fallible(h("_rt_freefile", &[], &[I32])),
     fallible(h("_rt_width", &[I64, I64], &[])),
     fallible(h("_rt_file_input_string", &[I64], STR)),
     fallible(h("_rt_file_input_number", &[I64], &[F64])),
@@ -202,6 +204,17 @@ pub static HELPERS: &[RtHelper] = &[
     h("_rt_timer", &[], &[F64]),
     fallible(fresh(h("_rt_date", &[], STR))),
     fallible(fresh(h("_rt_time", &[], STR))),
+    // OS, filesystem, environment, shell, sleep, and CLI arguments
+    fallible(fresh(h("_rt_command", &[], STR))),
+    fallible(h("_rt_kill", STR, &[])),
+    fallible(h("_rt_name", &[I64, I64, I64, I64], &[])),
+    fallible(h("_rt_mkdir", STR, &[])),
+    fallible(h("_rt_rmdir", STR, &[])),
+    fallible(h("_rt_chdir", STR, &[])),
+    fallible(fresh(h("_rt_environ_get", STR, STR))),
+    fallible(h("_rt_environ_set", STR, &[])),
+    fallible(h("_rt_shell", STR, &[])),
+    fallible(h("_rt_sleep", &[I64], &[])),
 ];
 
 /// The helper called `name`.
@@ -222,7 +235,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The runtime's sources, `rt/src/*.rs`, by module name.
-    const RT_SOURCES: [(&str, &str); 11] = [
+    const RT_SOURCES: [(&str, &str); 12] = [
         ("data", include_str!("../rt/src/data.rs")),
         ("error", include_str!("../rt/src/error.rs")),
         ("file", include_str!("../rt/src/file.rs")),
@@ -230,6 +243,7 @@ mod tests {
         ("crate", include_str!("../rt/src/lib.rs")),
         ("math", include_str!("../rt/src/math.rs")),
         ("num", include_str!("../rt/src/num.rs")),
+        ("os", include_str!("../rt/src/os.rs")),
         ("print", include_str!("../rt/src/print.rs")),
         ("string", include_str!("../rt/src/string.rs")),
         ("sys", include_str!("../rt/src/sys.rs")),

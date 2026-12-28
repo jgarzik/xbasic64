@@ -60,6 +60,10 @@ enum Mode {
         /// Disable runtime safety checks (array bounds, division by zero, overflow)
         #[arg(long = "unsafe")]
         no_checks: bool,
+
+        /// Arguments passed to the BASIC program (available via COMMAND$)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -127,13 +131,17 @@ fn main() {
 
 fn run_driver() -> Result<(), i32> {
     let mut args = Args::parse();
-    let run = match args.mode.take() {
-        Some(Mode::Run { input, no_checks }) => {
+    let (run, prog_args) = match args.mode.take() {
+        Some(Mode::Run {
+            input,
+            no_checks,
+            args: run_args,
+        }) => {
             args.input = Some(input);
             args.no_checks = no_checks;
-            true
+            (true, run_args)
         }
-        None => false,
+        None => (false, Vec::new()),
     };
     let input_file = &args.input.clone().expect("clap requires an input file");
 
@@ -194,7 +202,7 @@ fn run_driver() -> Result<(), i32> {
     };
     if run {
         // Runs the program, which ends the process; back only on failure.
-        let e = jit::run(&program, &symbols, opts);
+        let e = jit::run(&program, &symbols, opts, input_file, &prog_args);
         eprintln!("{}: error: {}", input_file, e);
         return Err(1);
     }

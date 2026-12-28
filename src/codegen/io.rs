@@ -346,6 +346,48 @@ impl FnGen<'_> {
             StmtKind::Beep => {
                 self.call_rt("_rt_beep", &[]);
             }
+            StmtKind::Kill(p) => {
+                let (ptr, len) = self.gen_expr(p).str();
+                self.call_rt("_rt_kill", &[ptr, len]);
+            }
+            StmtKind::Name { old, new } => {
+                let (op, ol) = self.gen_expr(old).str();
+                let (np, nl) = self.gen_expr(new).str();
+                self.call_rt("_rt_name", &[op, ol, np, nl]);
+            }
+            StmtKind::Mkdir(p) => {
+                let (ptr, len) = self.gen_expr(p).str();
+                self.call_rt("_rt_mkdir", &[ptr, len]);
+            }
+            StmtKind::Rmdir(p) => {
+                let (ptr, len) = self.gen_expr(p).str();
+                self.call_rt("_rt_rmdir", &[ptr, len]);
+            }
+            StmtKind::Chdir(p) => {
+                let (ptr, len) = self.gen_expr(p).str();
+                self.call_rt("_rt_chdir", &[ptr, len]);
+            }
+            StmtKind::Environ(s) => {
+                let (ptr, len) = self.gen_expr(s).str();
+                self.call_rt("_rt_environ_set", &[ptr, len]);
+            }
+            StmtKind::Shell(cmd) => {
+                let (ptr, len) = match cmd {
+                    Some(e) => self.gen_expr(e).str(),
+                    None => {
+                        let z = self.iconst(types::I64, 0);
+                        (z, z)
+                    }
+                };
+                self.call_rt("_rt_shell", &[ptr, len]);
+            }
+            StmtKind::Sleep(secs) => {
+                let s = match secs {
+                    Some(e) => self.gen_i64(e),
+                    None => self.iconst(types::I64, 0),
+                };
+                self.call_rt("_rt_sleep", &[s]);
+            }
             _ => unreachable!("not an I/O statement"),
         }
     }

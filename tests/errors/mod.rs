@@ -1424,7 +1424,12 @@ fn test_a_def_type_does_not_defeat_the_refusals() {
 /// has not written from one the program simply misspelled.
 #[test]
 fn test_documented_unimplemented_names_are_all_in_the_table() {
-    for source in ["NAME \"a\"\n", "KILL \"a\"\n", "FILES\n", "SHELL \"ls\"\n"] {
+    for source in [
+        "FILES\n",
+        "LPRINT \"a\"\n",
+        "X$ = INKEY$\n",
+        "X$ = INPUT$(1)\n",
+    ] {
         let err = compile_only(source).expect_err("must be refused");
         assert!(
             err.contains("not implemented yet"),
@@ -1452,12 +1457,12 @@ fn test_documented_unimplemented_names_are_all_in_the_table() {
 fn test_unsupported_statements_are_refused_with_their_reason() {
     let cases = [
         ("X = EXTERR(0): PRINT X\n", "MS-DOS"),
-        ("ENVIRON \"A=B\"\n", "not implemented yet"),
+        ("X$ = MKSMBF$(1.0)\n", "Microsoft Binary Format"),
+        ("X = FILEATTR(1, 1)\n", "not implemented yet"),
         ("LCOPY\n", "printer"),
         ("LLIST\n", "interpreter command"),
         ("DELETE 10\n", "interpreter command"),
         ("DELETE 10-20\n", "interpreter command"),
-        ("NAME \"a\" AS \"b\"\n", "NAME is not implemented yet"),
         ("CIRCLE (5,5), 3\n", "graphics is not supported"),
         ("VIEW (0,0)-(10,10)\n", "console windowing"),
         ("WINDOW (0,0)-(1,1)\n", "graphics is not supported"),

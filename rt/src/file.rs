@@ -500,6 +500,7 @@ fn open_error(why: sys::OpenFailure, mode: i64) -> &'static [u8] {
     match why {
         NotFound if mode == INPUT => &error::_err_notfound,
         NotFound | PathNotFound => &error::_err_pathnotfound,
+        AlreadyExists => &error::_err_fileexists,
         Denied => &error::_err_permission,
         BadName => &error::_err_badname,
         Other => &error::_err_access,
@@ -770,6 +771,19 @@ export! {
         for n in 1..FILES as i64 {
             unsafe { _rt_file_close(n) };
         }
+    }
+
+    /// FREEFILE: the lowest unused BASIC file number (1..15), or Too many
+    /// files (67) when every slot is open.
+    fn _rt_freefile() -> i32 {
+        let t = files();
+        for (i, s) in t.stream.iter().enumerate().skip(1) {
+            if s.is_null() {
+                return i as i32;
+            }
+        }
+        raise(&error::_err_toomanyfiles[..], 0);
+        0
     }
 
     /// PRINT # of a string.

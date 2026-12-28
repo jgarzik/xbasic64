@@ -501,4 +501,63 @@ impl Parser {
 
         Ok(StmtKind::Close(file_nums))
     }
+
+    pub(super) fn parse_kill(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume KILL
+        Ok(StmtKind::Kill(self.parse_expression()?))
+    }
+
+    pub(super) fn parse_name(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume NAME
+        let old = self.parse_expression()?;
+        self.expect(Token::As)?;
+        let new = self.parse_expression()?;
+        Ok(StmtKind::Name { old, new })
+    }
+
+    pub(super) fn parse_mkdir(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume MKDIR
+        Ok(StmtKind::Mkdir(self.parse_expression()?))
+    }
+
+    pub(super) fn parse_rmdir(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume RMDIR
+        Ok(StmtKind::Rmdir(self.parse_expression()?))
+    }
+
+    pub(super) fn parse_chdir(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume CHDIR
+        Ok(StmtKind::Chdir(self.parse_expression()?))
+    }
+
+    pub(super) fn parse_environ(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume ENVIRON
+        Ok(StmtKind::Environ(self.parse_expression()?))
+    }
+
+    pub(super) fn parse_shell(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume SHELL
+        let cmd = if matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+        ) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        Ok(StmtKind::Shell(cmd))
+    }
+
+    pub(super) fn parse_sleep(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume SLEEP
+        let secs = if matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+        ) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        Ok(StmtKind::Sleep(secs))
+    }
 }

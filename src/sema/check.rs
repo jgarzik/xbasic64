@@ -561,6 +561,43 @@ impl Analyzer {
                     self.check_numeric_operand(e, scope, line, "RANDOMIZE");
                 }
             }
+            StmtKind::Kill(p)
+            | StmtKind::Mkdir(p)
+            | StmtKind::Rmdir(p)
+            | StmtKind::Chdir(p)
+            | StmtKind::Environ(p) => {
+                let what = match &stmt.kind {
+                    StmtKind::Kill(_) => "KILL",
+                    StmtKind::Mkdir(_) => "MKDIR",
+                    StmtKind::Rmdir(_) => "RMDIR",
+                    StmtKind::Chdir(_) => "CHDIR",
+                    _ => "ENVIRON",
+                };
+                self.check_expr(p, scope, line);
+                self.reject_record_value(p, scope, line);
+                if self.expr_is_string(p, scope) == Some(false) {
+                    self.error(line, format!("{} needs a string argument", what));
+                }
+            }
+            StmtKind::Name { old, new } => {
+                for e in [old, new] {
+                    self.check_expr(e, scope, line);
+                    self.reject_record_value(e, scope, line);
+                    if self.expr_is_string(e, scope) == Some(false) {
+                        self.error(line, "NAME ... AS ... needs string filenames");
+                    }
+                }
+            }
+            StmtKind::Shell(Some(e)) => {
+                self.check_expr(e, scope, line);
+                self.reject_record_value(e, scope, line);
+                if self.expr_is_string(e, scope) == Some(false) {
+                    self.error(line, "SHELL needs a string command");
+                }
+            }
+            StmtKind::Sleep(Some(e)) => {
+                self.check_numeric_operand(e, scope, line, "SLEEP");
+            }
             StmtKind::MidAssign {
                 target,
                 start,
@@ -658,7 +695,7 @@ impl Analyzer {
 
         // Which arguments must be strings; every other one must be numeric.
         let string_args: &[usize] = match name {
-            "LEN" | "ASC" | "VAL" | "LTRIM$" | "RTRIM$" | "UCASE$" | "LCASE$" => &[0],
+            "LEN" | "ASC" | "VAL" | "LTRIM$" | "RTRIM$" | "UCASE$" | "LCASE$" | "ENVIRON$" => &[0],
             "LEFT$" | "RIGHT$" | "MID$" => &[0],
             // The CV* family decodes the bytes MK*$ produced.
             "CVI" | "CVL" | "CVS" | "CVD" => &[0],
@@ -690,6 +727,7 @@ impl Analyzer {
                 | "CVL"
                 | "CVS"
                 | "CVD"
+                | "ENVIRON$"
         );
 
         for (i, arg) in args.iter().enumerate() {

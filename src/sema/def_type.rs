@@ -404,7 +404,15 @@ fn rewrite_names(
             | StmtKind::Close { .. }
             | StmtKind::Width { .. }
             | StmtKind::GetPut { .. }
-            | StmtKind::Lock { .. } => {}
+            | StmtKind::Lock { .. }
+            | StmtKind::Kill(_)
+            | StmtKind::Name { .. }
+            | StmtKind::Mkdir(_)
+            | StmtKind::Rmdir(_)
+            | StmtKind::Chdir(_)
+            | StmtKind::Environ(_)
+            | StmtKind::Shell(_)
+            | StmtKind::Sleep(_) => {}
         }
 
         // Nested bodies.

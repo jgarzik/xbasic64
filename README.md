@@ -59,6 +59,9 @@ cargo build --release
 # Run a BASIC program at once (compiled into memory, then run)
 xbasic64 run program.bas
 
+# Pass command-line arguments (read via COMMAND$)
+xbasic64 run program.bas -- arg1 arg2
+
 # Compile a BASIC program to an executable
 xbasic64 program.bas
 

@@ -1187,3 +1187,97 @@ RESUME NEXT
     .unwrap();
     assert_eq!(crate::common::lines(&out), vec!["e1 5", "e2 64", "e3 0"]);
 }
+
+/// OS & filesystem statements (`MKDIR`, `CHDIR`, `NAME ... AS ...`, `KILL`,
+/// `RMDIR`), `ENVIRON`/`ENVIRON$`, `SHELL`, `SLEEP`, `FREEFILE`, and
+/// contextual keyword variable names (`NAME$`, `KILL`, `SLEEP`).
+#[test]
+fn test_os_filesystem_environ_shell_sleep_and_freefile() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+
+' Contextual keywords remain usable as variables.
+NAME$ = "Bob"
+KILL = 5
+SLEEP = 10
+PRINT NAME$; KILL; SLEEP
+
+' FREEFILE allocates lowest free slot and raises 67 when full.
+F1 = FREEFILE
+OPEN "f1.txt" FOR OUTPUT AS #F1
+F2 = FREEFILE
+PRINT #F1, "hello"
+CLOSE #F1
+F3 = FREEFILE
+PRINT F1; F2; F3
+
+' MKDIR, CHDIR, NAME, KILL, RMDIR and trapped errors.
+MKDIR "sub"
+CHDIR "sub"
+OPEN "a.txt" FOR OUTPUT AS #1
+PRINT #1, "data"
+CLOSE #1
+NAME "a.txt" AS "b.txt"
+OPEN "c.txt" FOR OUTPUT AS #1
+CLOSE #1
+E = 0: NAME "b.txt" AS "c.txt"
+PRINT "dup"; E
+KILL "b.txt"
+KILL "c.txt"
+E = 0: KILL "missing.txt"
+PRINT "miss"; E
+CHDIR ".."
+RMDIR "sub"
+E = 0: CHDIR "no_such_dir"
+PRINT "nodir"; E
+
+' ENVIRON and ENVIRON$.
+ENVIRON "XB64_TEST_VAR=HelloWorld"
+PRINT ENVIRON$("XB64_TEST_VAR")
+ENVIRON "XB64_TEST_VAR="
+PRINT "["; ENVIRON$("XB64_TEST_VAR"); "]"
+E = 0: ENVIRON "NO_EQUALS"
+PRINT "badeq"; E
+
+' SHELL runs a command.
+SHELL "echo from-shell"
+
+' SLEEP 0 returns cleanly on empty stdin; negative SLEEP raises 5.
+SLEEP 0
+E = 0: SLEEP -1
+PRINT "badsleep"; E
+
+' FREEFILE raises 67 (Too many files) when all 15 slots are open.
+FOR I = 1 TO 15
+    OPEN "slot" + LTRIM$(STR$(I)) + ".txt" FOR OUTPUT AS #I
+NEXT I
+E = 0: X = FREEFILE
+PRINT "full"; E
+CLOSE
+END
+
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec![
+            "Bob 5  10",
+            "1  2  1",
+            "dup 58",
+            "miss 53",
+            "nodir 76",
+            "HelloWorld",
+            "[]",
+            "badeq 5",
+            "from-shell",
+            "badsleep 5",
+            "full 67",
+        ]
+    );
+}

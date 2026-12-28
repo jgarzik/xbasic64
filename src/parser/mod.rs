@@ -723,6 +723,38 @@ impl Parser {
                         self.advance();
                         Ok(StmtKind::Close(Vec::new()))
                     }
+                    // OS, filesystem, environment, shell, and sleep statements:
+                    // contextual so variables/SUBs named NAME$, SLEEP, etc. stay valid.
+                    "KILL" if !self.at_assignment() && !self.declared_procs.contains("KILL") => {
+                        self.parse_kill()
+                    }
+                    "NAME"
+                        if !self.at_assignment()
+                            && !self.declared_procs.contains("NAME")
+                            && self.next_is_an_operand() =>
+                    {
+                        self.parse_name()
+                    }
+                    "MKDIR" if !self.at_assignment() && !self.declared_procs.contains("MKDIR") => {
+                        self.parse_mkdir()
+                    }
+                    "RMDIR" if !self.at_assignment() && !self.declared_procs.contains("RMDIR") => {
+                        self.parse_rmdir()
+                    }
+                    "CHDIR" if !self.at_assignment() && !self.declared_procs.contains("CHDIR") => {
+                        self.parse_chdir()
+                    }
+                    "ENVIRON"
+                        if !self.at_assignment() && !self.declared_procs.contains("ENVIRON") =>
+                    {
+                        self.parse_environ()
+                    }
+                    "SHELL" if !self.at_assignment() && !self.declared_procs.contains("SHELL") => {
+                        self.parse_shell()
+                    }
+                    "SLEEP" if !self.at_assignment() && !self.declared_procs.contains("SLEEP") => {
+                        self.parse_sleep()
+                    }
                     // TIMER ON / OFF / STOP switch event trapping.
                     "TIMER"
                         if matches!(self.peek_at(1), Token::On | Token::Stop)

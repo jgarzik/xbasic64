@@ -58,15 +58,18 @@ const BUILTINS: &[(&str, usize, usize)] = &[
     ("CHR$", 1, 1),
     ("CINT", 1, 1),
     ("CLNG", 1, 1),
+    ("COMMAND$", 0, 0),
     ("COS", 1, 1),
     ("CSNG", 1, 1),
     ("CVD", 1, 1),
     ("CVI", 1, 1),
     ("CVL", 1, 1),
     ("CVS", 1, 1),
+    ("ENVIRON$", 1, 1),
     ("EOF", 1, 1),
     ("EXP", 1, 1),
     ("FIX", 1, 1),
+    ("FREEFILE", 0, 0),
     ("HEX$", 1, 1),
     ("INSTR", 2, 3),
     ("INT", 1, 1),
@@ -139,16 +142,29 @@ const UNSUPPORTED: &[(&str, &str)] = &[
     ("INPUT$", "INPUT$ is not implemented yet"),
     ("CSRLIN", "console cursor position is not implemented yet"),
     ("VIEW", "console windowing is not implemented yet"),
-    ("SLEEP", "SLEEP is not implemented yet"),
-    ("SHELL", "SHELL is not implemented yet"),
-    ("ENVIRON$", "ENVIRON$ is not implemented yet"),
-    ("ENVIRON", "ENVIRON is not implemented yet"),
-    ("KILL", "KILL is not implemented yet"),
-    ("NAME", "NAME is not implemented yet"),
     ("FILES", "FILES is not implemented yet"),
-    ("CHDIR", "CHDIR is not implemented yet"),
-    ("MKDIR", "MKDIR is not implemented yet"),
-    ("RMDIR", "RMDIR is not implemented yet"),
+    (
+        "MKSMBF$",
+        "Microsoft Binary Format conversion is not supported",
+    ),
+    (
+        "MKDMBF$",
+        "Microsoft Binary Format conversion is not supported",
+    ),
+    (
+        "CVSMBF",
+        "Microsoft Binary Format conversion is not supported",
+    ),
+    (
+        "CVDMBF",
+        "Microsoft Binary Format conversion is not supported",
+    ),
+    ("FILEATTR", "FILEATTR is not implemented yet"),
+    (
+        "SADD",
+        "direct string addresses have no meaning in a 64-bit hosted program",
+    ),
+    ("SETMEM", "SETMEM sets interpreter memory limits"),
     // Refused for now with a reason, rather than a promise about the future.
     // Some of these describe a machine xbasic64 does not target -- the 8086's
     // memory map, its I/O ports, its display adapters -- and some are simply
@@ -618,6 +634,17 @@ pub(crate) fn for_each_expr<'a>(stmt: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
             bg.iter().for_each(&mut *f);
         }
         StmtKind::Randomize(seed) => seed.iter().for_each(&mut *f),
+        StmtKind::Kill(p)
+        | StmtKind::Mkdir(p)
+        | StmtKind::Rmdir(p)
+        | StmtKind::Chdir(p)
+        | StmtKind::Environ(p) => f(p),
+        StmtKind::Name { old, new } => {
+            f(old);
+            f(new);
+        }
+        StmtKind::Shell(cmd) => cmd.iter().for_each(&mut *f),
+        StmtKind::Sleep(secs) => secs.iter().for_each(&mut *f),
         StmtKind::RaiseError(e) => f(e),
         StmtKind::OnError(_) | StmtKind::Resume(_) => {}
         StmtKind::Const { value, .. } => f(value),
@@ -794,6 +821,17 @@ pub(crate) fn for_each_expr_mut(stmt: &mut Stmt, f: &mut impl FnMut(&mut Expr)) 
             bg.iter_mut().for_each(&mut *f);
         }
         StmtKind::Randomize(seed) => seed.iter_mut().for_each(&mut *f),
+        StmtKind::Kill(p)
+        | StmtKind::Mkdir(p)
+        | StmtKind::Rmdir(p)
+        | StmtKind::Chdir(p)
+        | StmtKind::Environ(p) => f(p),
+        StmtKind::Name { old, new } => {
+            f(old);
+            f(new);
+        }
+        StmtKind::Shell(cmd) => cmd.iter_mut().for_each(&mut *f),
+        StmtKind::Sleep(secs) => secs.iter_mut().for_each(&mut *f),
         StmtKind::RaiseError(e) => f(e),
         StmtKind::OnError(_) | StmtKind::Resume(_) => {}
         StmtKind::Const { value, .. } => f(value),

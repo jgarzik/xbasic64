@@ -343,6 +343,19 @@ impl FnGen<'_> {
                 self.gen_print_position(&upper, &args[0], console);
                 double(self.f64const(0.0))
             }
+            "COMMAND$" => {
+                let r = self.call_rt("_rt_command", &[]);
+                Val::Str(r[0], r[1])
+            }
+            "ENVIRON$" => {
+                let (p, l) = self.str_arg(&args[0]);
+                let r = self.call_rt("_rt_environ_get", &[p, l]);
+                Val::Str(r[0], r[1])
+            }
+            "FREEFILE" => {
+                let r = self.call_rt("_rt_freefile", &[])[0];
+                Val::Num(DataType::Long, r)
+            }
             _ => {
                 let v = self.array_load(&upper, args);
                 self.guard_load(v)

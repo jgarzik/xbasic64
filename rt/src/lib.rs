@@ -55,6 +55,7 @@ pub mod file;
 pub mod input;
 pub mod math;
 pub mod num;
+pub mod os;
 pub mod print;
 pub mod string;
 pub mod sys;

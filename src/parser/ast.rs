@@ -224,6 +224,25 @@ pub enum StmtKind {
     /// GW-BASIC prompts for a seed when none is given; a compiled program has
     /// nobody to prompt, so `None` means "seed from the clock".
     Randomize(Option<Expr>),
+    /// `KILL path$`: delete a file.
+    Kill(Expr),
+    /// `NAME old$ AS new$`: rename or move a file.
+    Name {
+        old: Expr,
+        new: Expr,
+    },
+    /// `MKDIR path$`: create a directory.
+    Mkdir(Expr),
+    /// `RMDIR path$`: remove an empty directory.
+    Rmdir(Expr),
+    /// `CHDIR path$`: change the current working directory.
+    Chdir(Expr),
+    /// `ENVIRON "KEY=VALUE"`: set or clear an environment variable.
+    Environ(Expr),
+    /// `SHELL [cmd$]`: run a command (or default shell) in a subshell.
+    Shell(Option<Expr>),
+    /// `SLEEP [secs]`: pause for `secs` seconds, or wait for input if omitted.
+    Sleep(Option<Expr>),
     Restore(Option<GotoTarget>),
     Cls,
     SelectCase {

@@ -30,6 +30,12 @@ impl FnGen<'_> {
             let count = self.iconst(types::I64, items as i64);
             self.call_rt("_rt_data_init", &[table, count]);
         }
+        // Capture `(argc, argv)` for COMMAND$ before any BASIC statement runs.
+        let entry = self.b.current_block().expect("main entry block");
+        let params = self.b.block_params(entry).to_vec();
+        let argc = self.b.ins().sextend(types::I64, params[0]);
+        let argv = params[1];
+        self.call_rt("_rt_set_args", &[argc, argv]);
         // The console is file handle 0, and each platform's runtime seeds
         // that slot its own way.
         self.call_rt("_rt_platform_init", &[]);
@@ -227,7 +233,15 @@ impl FnGen<'_> {
             | StmtKind::Locate { .. }
             | StmtKind::Color { .. }
             | StmtKind::Cls
-            | StmtKind::Beep => self.gen_io_stmt(stmt),
+            | StmtKind::Beep
+            | StmtKind::Kill(_)
+            | StmtKind::Name { .. }
+            | StmtKind::Mkdir(_)
+            | StmtKind::Rmdir(_)
+            | StmtKind::Chdir(_)
+            | StmtKind::Environ(_)
+            | StmtKind::Shell(_)
+            | StmtKind::Sleep(_) => self.gen_io_stmt(stmt),
 
             StmtKind::Resume(_) | StmtKind::OnError(_) | StmtKind::RaiseError(_) => {
                 self.gen_trap_stmt(stmt)

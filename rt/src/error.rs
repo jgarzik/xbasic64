@@ -43,8 +43,10 @@ messages! {
     _err_permission = "Permission denied";
     _err_notfound = "File not found";
     _err_alreadyopen = "File already open";
+    _err_fileexists = "File already exists";
     _err_pastend = "Input past end of file";
     _err_badname = "Bad file name";
+    _err_toomanyfiles = "Too many files";
     _err_access = "Path/File access error";
     _err_pathnotfound = "Path not found";
     _err_unprintable = "Unprintable error";
@@ -57,7 +59,7 @@ messages! {
 /// meant in 1983. Searched by number too, for the ERROR statement -- so
 /// where two messages share a number the first listed is the one ERROR n
 /// raises.
-static ERR_CODES: [(&[u8], u64); 21] = [
+static ERR_CODES: [(&[u8], u64); 23] = [
     (&_err_syntax, 2),
     (&_err_noreturn, 3),
     (&_err_outofdata, 4),
@@ -74,8 +76,10 @@ static ERR_CODES: [(&[u8], u64); 21] = [
     (&_err_notfound, 53),
     (&_err_badmode, 54),
     (&_err_alreadyopen, 55),
+    (&_err_fileexists, 58),
     (&_err_pastend, 62),
     (&_err_badname, 64),
+    (&_err_toomanyfiles, 67),
     (&_err_permission, 70),
     (&_err_access, 75),
     (&_err_pathnotfound, 76),

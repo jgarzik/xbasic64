@@ -147,7 +147,9 @@ impl FnGen<'_> {
         match upper.as_str() {
             "CINT" => DataType::Integer,
             "LEN" | "ASC" | "INSTR" | "CLNG" => DataType::Long,
-            "EOF" | "LBOUND" | "UBOUND" | "POS" | "FRE" | "ERR" | "ERL" => DataType::Long,
+            "EOF" | "LBOUND" | "UBOUND" | "POS" | "FRE" | "ERR" | "ERL" | "FREEFILE" => {
+                DataType::Long
+            }
             "CSNG" => DataType::Single,
             _ => DataType::from_suffix(name),
         }

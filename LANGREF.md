@@ -1869,10 +1869,37 @@ The reason says whether waiting will help.
 Each of these is practical on both Linux and Windows and simply has not been
 written. Programs using them are refused today.
 
-- **Console control** -- `CSRLIN`, `VIEW PRINT`, `INKEY$`, `SLEEP`, `KEY`
-- **Operating system** -- `SHELL`, `ENVIRON`, `ENVIRON$`, `KILL`, `NAME`, `FILES`, `CHDIR`, `MKDIR`, `RMDIR`
+- **Console control** -- `CSRLIN`, `VIEW PRINT`, `INKEY$`, `KEY`
+- **Operating system** -- `FILES`
 - **Sound and printer** -- `SOUND`, `PLAY`, `LPRINT`, `LPOS`, `LCOPY`
-- **Odds and ends** -- `INPUT$`
+- **Odds and ends** -- `INPUT$`, `FILEATTR`
+
+### System, Filesystem, and CLI Builtins
+
+xbasic64 provides QuickBASIC's portable OS, filesystem, environment, and CLI
+statements and functions:
+
+- `KILL path$` -- delete a file (trappable: 53 File not found, 64 Bad file name, 70 Permission denied)
+- `NAME old$ AS new$` -- rename a file (58 File already exists if `new$` exists)
+- `MKDIR path$`, `RMDIR path$`, `CHDIR path$` -- create, remove, or enter a directory
+- `ENVIRON "KEY=VALUE"` / `ENVIRON "KEY="` -- set or unset an environment variable
+- `ENVIRON$(name$)` -- read an environment variable (`""` if unset)
+- `SHELL [cmd$]` -- flush output and execute a command via the platform shell
+- `SLEEP [secs]` -- pause for `secs` whole seconds, or wait for input when omitted/0
+- `COMMAND$` -- command-line arguments after the program name, space-joined, case-preserved (`./prog arg1 arg2` or `xbasic64 run prog.bas -- arg1 arg2`)
+- `FREEFILE` -- lowest unused file number (`1..15`; raises 67 Too many files when full)
+
+```basic
+' Example: environment, command-line arguments, and FREEFILE
+ENVIRON "DEMO_KEY=ok"
+PRINT ENVIRON$("DEMO_KEY")
+PRINT COMMAND$
+F = FREEFILE
+OPEN "tmp.txt" FOR OUTPUT AS #F
+PRINT #F, "hello"
+CLOSE #F
+KILL "tmp.txt"
+```
 
 ### Out of scope
 
