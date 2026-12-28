@@ -403,21 +403,15 @@ impl Analyzer {
                     self.check_expr(&f.width, scope, line);
                     self.reject_record_value(&f.width, scope, line);
                     self.require_numeric(&f.width, scope, line, "a FIELD width");
+                    self.check_lvalue(&f.target, scope, line);
                     self.reject_const_lvalue(&f.target, line, "FIELD");
                     // A field names a slice of the record buffer, so only a
                     // string variable can hold one.
-                    if !f.target.name.ends_with('$') {
+                    if self.expr_is_string(&lvalue_as_expr(&f.target), scope) == Some(false) {
                         self.error(
                             line,
                             format!("FIELD target '{}' must be a string variable", f.target.name),
                         );
-                    }
-                    if let Some(indices) = &f.target.indices {
-                        self.check_array_use(&f.target.name, indices.len(), scope, line);
-                        for e in indices {
-                            self.check_expr(e, scope, line);
-                            self.require_numeric(e, scope, line, "an array subscript");
-                        }
                     }
                 }
             }
@@ -428,8 +422,9 @@ impl Analyzer {
             } => {
                 self.check_expr(value, scope, line);
                 let word = if *right { "RSET" } else { "LSET" };
+                self.check_lvalue(target, scope, line);
                 self.reject_const_lvalue(target, line, word);
-                if !target.name.ends_with('$') {
+                if self.expr_is_string(&lvalue_as_expr(target), scope) == Some(false) {
                     self.error(
                         line,
                         format!("{} needs a string variable, not '{}'", word, target.name),
@@ -438,16 +433,12 @@ impl Analyzer {
                 if self.expr_is_string(value, scope) == Some(false) {
                     self.error(line, format!("{} needs a string value", word));
                 }
-                if let Some(indices) = &target.indices {
-                    self.check_array_use(&target.name, indices.len(), scope, line);
-                    for e in indices {
-                        self.check_expr(e, scope, line);
-                        self.require_numeric(e, scope, line, "an array subscript");
-                    }
-                }
             }
             StmtKind::GetPut {
-                file_num, record, ..
+                file_num,
+                record,
+                target,
+                is_put,
             } => {
                 self.check_file_num(file_num, scope, line);
                 if let Some(r) = record {
@@ -455,6 +446,21 @@ impl Analyzer {
                     self.reject_record_value(r, scope, line);
                     self.require_numeric(r, scope, line, "a record number");
                 }
+                if let Some(t) = target {
+                    // Direct GET/PUT accepts scalars, strings, AND whole TYPE
+                    // records, so check the target expression without calling
+                    // `reject_record_value`.
+                    let e = lvalue_as_expr(t);
+                    self.check_expr(&e, scope, line);
+                    let word = if *is_put { "PUT" } else { "GET" };
+                    self.reject_const_lvalue(t, line, word);
+                }
+            }
+            StmtKind::Seek { file_num, pos } => {
+                self.check_file_num(file_num, scope, line);
+                self.check_expr(pos, scope, line);
+                self.reject_record_value(pos, scope, line);
+                self.require_numeric(pos, scope, line, "a SEEK position");
             }
             StmtKind::Lock {
                 file_num, range, ..
@@ -684,6 +690,30 @@ impl Analyzer {
                 ));
             }
             return None;
+        }
+
+        // LEN accepts any string expression, any TYPE record, or any numeric
+        // variable/array element/field (returning its packed byte size).
+        if name == "LEN" {
+            let arg = args.first()?;
+            if self.expr_is_string(arg, scope) == Some(true)
+                || self.record_type_of(arg, scope).is_some()
+            {
+                return None;
+            }
+            let is_var = matches!(
+                arg,
+                Expr::Variable(_) | Expr::ArrayAccess { .. } | Expr::Field { .. }
+            ) || matches!(
+                arg,
+                Expr::FnCall { name: n, args: a }
+                    if !a.is_empty()
+                        && self.symbols.lookup_array(scope, &n.to_uppercase()).is_some()
+            );
+            if is_var {
+                return None;
+            }
+            return Some("argument 1 of 'LEN' must be a string or variable".to_string());
         }
 
         // FRE takes either: `FRE("")` is GW-BASIC's usual spelling, and the
@@ -1147,7 +1177,7 @@ impl Analyzer {
                         if args.len() == 1 { "was" } else { "were" }
                     ),
                 );
-            } else if matches!(upper.as_str(), "EOF" | "LOF" | "LOC") {
+            } else if matches!(upper.as_str(), "EOF" | "LOF" | "LOC" | "SEEK") {
                 // check_expr has already walked the argument on the way here.
                 self.check_file_num_value(&args[0], scope, line);
             }

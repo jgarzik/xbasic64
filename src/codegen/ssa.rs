@@ -89,6 +89,11 @@ fn names_in(body: &[Stmt]) -> HashSet<String> {
             StmtKind::LineInput { var, .. } => {
                 names.insert(var.name.to_uppercase());
             }
+            StmtKind::GetPut {
+                target: Some(t), ..
+            } => {
+                names.insert(t.name.to_uppercase());
+            }
             StmtKind::Swap(a, b) => {
                 names.insert(a.name.to_uppercase());
                 names.insert(b.name.to_uppercase());

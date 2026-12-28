@@ -91,6 +91,9 @@ impl FnGen<'_> {
                 | StmtKind::MidAssign { target, .. }
                 | StmtKind::FieldAssign { target, .. }
                 | StmtKind::SetField { target, .. } => indexed(target),
+                StmtKind::GetPut {
+                    target: Some(t), ..
+                } => indexed(t),
                 _ => {}
             }
             for_each_expr(stmt, &mut |e| exprs.push(e));

@@ -285,7 +285,8 @@ impl Parser {
             Some('I') => FileMode::Input,
             Some('A') => FileMode::Append,
             Some('R') => FileMode::Random,
-            _ => return err(format!("OPEN mode \"{}\" is not O, I, A or R", m)),
+            Some('B') => FileMode::Binary,
+            _ => return err(format!("OPEN mode \"{}\" is not O, I, A, R or B", m)),
         };
         let file_num = self.parse_file_number_hash_optional()?;
         self.expect(Token::Comma)?;
@@ -316,35 +317,41 @@ impl Parser {
             return self.parse_open_short(filename);
         }
 
-        // Expect FOR
-        self.expect(Token::For)?;
+        // `OPEN file AS #n` omits `FOR mode` and defaults to RANDOM.
+        let mode = if matches!(self.peek(), Token::As) {
+            FileMode::Random
+        } else {
+            self.expect(Token::For)?;
 
-        // Parse mode (INPUT, OUTPUT, APPEND, RANDOM)
-        let mode = match self.peek() {
-            Token::Input => {
-                self.advance();
-                FileMode::Input
-            }
-            Token::Output => {
-                self.advance();
-                FileMode::Output
-            }
-            Token::Append => {
-                self.advance();
-                FileMode::Append
-            }
-            // RANDOM is not a reserved word: only this position gives it a
-            // meaning, so a program may still use the name elsewhere.
-            Token::Ident(n) if n.eq_ignore_ascii_case("RANDOM") => {
-                self.advance();
-                FileMode::Random
-            }
-            tok => {
-                let tok = tok.clone();
-                return err(format!(
-                    "expected INPUT, OUTPUT, APPEND or RANDOM, got {}",
-                    describe_token(&tok)
-                ));
+            // Parse mode (INPUT, OUTPUT, APPEND, RANDOM, BINARY)
+            match self.peek() {
+                Token::Input => {
+                    self.advance();
+                    FileMode::Input
+                }
+                Token::Output => {
+                    self.advance();
+                    FileMode::Output
+                }
+                Token::Append => {
+                    self.advance();
+                    FileMode::Append
+                }
+                Token::Ident(n) if n.eq_ignore_ascii_case("RANDOM") => {
+                    self.advance();
+                    FileMode::Random
+                }
+                Token::Ident(n) if n.eq_ignore_ascii_case("BINARY") => {
+                    self.advance();
+                    FileMode::Binary
+                }
+                tok => {
+                    let tok = tok.clone();
+                    return err(format!(
+                        "expected INPUT, OUTPUT, APPEND, RANDOM or BINARY, got {}",
+                        describe_token(&tok)
+                    ));
+                }
             }
         };
 
@@ -412,30 +419,49 @@ impl Parser {
         })
     }
 
-    /// `GET #n[, record]` / `PUT #n[, record]`
+    /// `GET #n[, record][, var]` / `PUT #n[, record][, var]`
     pub(super) fn parse_get_put(&mut self, is_put: bool) -> PResult<StmtKind> {
         self.advance(); // consume GET or PUT
         let file_num = self.parse_file_number_hash_optional()?;
-        let record = if matches!(self.peek(), Token::Comma) {
+        let mut record = None;
+        let mut target = None;
+        if matches!(self.peek(), Token::Comma) {
             self.advance();
-            // `GET #1,` with nothing after it means "the next record", the same
-            // as leaving the comma off.
-            if matches!(
+            if matches!(self.peek(), Token::Comma) {
+                // `GET #1, , var`: omitted record/byte position, explicit target.
+                self.advance();
+                target = Some(self.parse_lvalue()?);
+            } else if !matches!(
                 self.peek(),
                 Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
             ) {
-                None
-            } else {
-                Some(self.parse_expression()?)
+                record = Some(self.parse_expression()?);
+                if matches!(self.peek(), Token::Comma) {
+                    self.advance();
+                    if !matches!(
+                        self.peek(),
+                        Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+                    ) {
+                        target = Some(self.parse_lvalue()?);
+                    }
+                }
             }
-        } else {
-            None
-        };
+        }
         Ok(StmtKind::GetPut {
             file_num,
             record,
+            target,
             is_put,
         })
+    }
+
+    /// `SEEK #n, pos`
+    pub(super) fn parse_seek(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume SEEK
+        let file_num = self.parse_file_number_hash_optional()?;
+        self.expect(Token::Comma)?;
+        let pos = self.parse_expression()?;
+        Ok(StmtKind::Seek { file_num, pos })
     }
 
     /// `LOCK #n[, start [TO end]]` / `UNLOCK #n[, start [TO end]]`

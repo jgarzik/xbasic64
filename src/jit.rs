@@ -210,6 +210,22 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
             rt::file::_rt_file_print_tab as *const u8,
         ),
         ("_rt_file_put", rt::file::_rt_file_put as *const u8),
+        (
+            "_rt_file_read_bytes",
+            rt::file::_rt_file_read_bytes as *const u8,
+        ),
+        (
+            "_rt_file_seek_get",
+            rt::file::_rt_file_seek_get as *const u8,
+        ),
+        (
+            "_rt_file_seek_set",
+            rt::file::_rt_file_seek_set as *const u8,
+        ),
+        (
+            "_rt_file_write_bytes",
+            rt::file::_rt_file_write_bytes as *const u8,
+        ),
         ("_rt_fixed", rt::string::_rt_fixed as *const u8),
         ("_rt_freefile", rt::file::_rt_freefile as *const u8),
         ("_rt_hex", rt::string::_rt_hex as *const u8),

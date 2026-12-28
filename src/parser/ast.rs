@@ -287,12 +287,19 @@ pub enum StmtKind {
         /// `RSET` right-justifies; `LSET` left-justifies.
         right: bool,
     },
-    /// `GET #n[, rec]` / `PUT #n[, rec]` -- move one record between the file
-    /// and its buffer. Without a record number the next one is used.
+    /// `GET #n[, rec][, var]` / `PUT #n[, rec][, var]` -- move one record or
+    /// variable between the file and memory. Without a record/byte position
+    /// the next one is used.
     GetPut {
         file_num: Expr,
         record: Option<Expr>,
+        target: Option<LValue>,
         is_put: bool,
+    },
+    /// `SEEK #n, pos` -- position a file at 1-based record (RANDOM) or byte.
+    Seek {
+        file_num: Expr,
+        pos: Expr,
     },
     /// `LOCK`/`UNLOCK #n[, start [TO end]]` -- advisory record locking.
     Lock {
@@ -316,6 +323,7 @@ pub enum FileMode {
     Output,
     Append,
     Random,
+    Binary,
 }
 
 #[derive(Debug, Clone)]

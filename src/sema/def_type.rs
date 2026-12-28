@@ -370,6 +370,11 @@ fn rewrite_names(
             StmtKind::Field { fields, .. } => fields
                 .iter_mut()
                 .for_each(|f| lvalue(&mut f.target, scope, table, procs, as_typed)),
+            StmtKind::GetPut { target, .. } => {
+                if let Some(t) = target {
+                    lvalue(t, scope, table, procs, as_typed);
+                }
+            }
 
             // Nothing outside an expression to rename. A procedure call names
             // a procedure, a GOTO names a label, and neither is a variable.
@@ -403,7 +408,7 @@ fn rewrite_names(
             | StmtKind::Open { .. }
             | StmtKind::Close { .. }
             | StmtKind::Width { .. }
-            | StmtKind::GetPut { .. }
+            | StmtKind::Seek { .. }
             | StmtKind::Lock { .. }
             | StmtKind::Kill(_)
             | StmtKind::Name { .. }

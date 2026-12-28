@@ -1889,6 +1889,33 @@ statements and functions:
 - `COMMAND$` -- command-line arguments after the program name, space-joined, case-preserved (`./prog arg1 arg2` or `xbasic64 run prog.bas -- arg1 arg2`)
 - `FREEFILE` -- lowest unused file number (`1..15`; raises 67 Too many files when full)
 
+### Binary and Record File I/O
+
+In addition to sequential files and GW-BASIC `FIELD` random files, xbasic64
+supports QuickBASIC binary and direct-variable I/O:
+
+- `OPEN file$ FOR BINARY AS #n` (or `OPEN "B", #n, file$`) -- byte-addressed read/write mode
+- `OPEN file$ AS #n [LEN = r]` -- omitting `FOR mode` defaults to `FOR RANDOM`
+- `SEEK #n, pos` and `SEEK(n)` -- set/query the next 1-based record (`RANDOM`) or 1-based byte offset (`BINARY`/sequential)
+- `GET #n, [pos], var` and `PUT #n, [pos], var` -- direct little-endian packed serialization (`INTEGER`=2, `LONG`=4, `SINGLE`=4, `DOUBLE`=8, `STRING * n`=n, `TYPE`=packed sum of fields; variable-length strings read/write `LEN(s$)` bytes)
+- `LEN(var)` -- returns the packed byte size of numeric variables and `TYPE` records (usable in `OPEN ... LEN = LEN(rec)`)
+- `FIELD`, `LSET`, and `RSET` accept any string variable (`$`, `DEFSTR`, `AS STRING`, `AS STRING * n`)
+
+```basic
+TYPE Rec
+    Id AS LONG
+    Label AS STRING * 8
+END TYPE
+DIM R AS Rec
+R.Id = 7: R.Label = "item"
+OPEN "rec.dat" AS #1 LEN = LEN(R)
+PUT #1, 1, R
+SEEK #1, 1
+GET #1, , R
+CLOSE #1
+KILL "rec.dat"
+```
+
 ```basic
 ' Example: environment, command-line arguments, and FREEFILE
 ENVIRON "DEMO_KEY=ok"

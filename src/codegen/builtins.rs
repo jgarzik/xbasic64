@@ -189,9 +189,18 @@ impl FnGen<'_> {
                 double(r)
             }
             "LEN" => {
-                let (_, l) = self.str_arg(&args[0]);
-                let r = self.b.ins().ireduce(types::I32, l);
-                Val::Num(DataType::Long, r)
+                if let Some(rec_ty) = self.record_type_of(&args[0]) {
+                    let n = self.cg.symbols.packed_size(&rec_ty) as i64;
+                    Val::Num(DataType::Long, self.iconst(types::I32, n))
+                } else if self.expr_type(&args[0]) == DataType::String {
+                    let (_, l) = self.str_arg(&args[0]);
+                    let r = self.b.ins().ireduce(types::I32, l);
+                    Val::Num(DataType::Long, r)
+                } else {
+                    let ty = storage::type_ref_of(self.expr_type(&args[0]));
+                    let n = self.cg.symbols.packed_size(&ty) as i64;
+                    Val::Num(DataType::Long, self.iconst(types::I32, n))
+                }
             }
             "LEFT$" | "RIGHT$" => {
                 let (p, l) = self.str_arg(&args[0]);
@@ -355,6 +364,11 @@ impl FnGen<'_> {
             "FREEFILE" => {
                 let r = self.call_rt("_rt_freefile", &[])[0];
                 Val::Num(DataType::Long, r)
+            }
+            "SEEK" => {
+                let f = self.file_num(&args[0]);
+                let r = self.call_rt("_rt_file_seek_get", &[f])[0];
+                double(r)
             }
             _ => {
                 let v = self.array_load(&upper, args);

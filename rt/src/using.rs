@@ -571,9 +571,12 @@ mod tests {
         assert_eq!(s(b"x", 300).len(), 255);
     }
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Whole statements, to a file, as the asm runtime printed them.
     #[test]
     fn statements_reuse_the_format() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("using.txt");
         let name = path.to_str().unwrap();
@@ -600,6 +603,7 @@ mod tests {
 
     #[test]
     fn nested_and_aborted_frames_isolate_state() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested.txt");
         let name = path.to_str().unwrap();

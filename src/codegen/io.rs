@@ -9,7 +9,7 @@ impl FnGen<'_> {
     /// A file number as an i64. A literal is taken as written -- sema has
     /// checked it -- and anything else is checked against the handle
     /// table's slots.
-    fn file_num(&mut self, e: &Expr) -> Value {
+    pub(super) fn file_num(&mut self, e: &Expr) -> Value {
         if let Expr::Literal(Literal::Integer(n)) = e {
             return self.iconst(types::I64, *n);
         }
@@ -226,6 +226,7 @@ impl FnGen<'_> {
                             FileMode::Input => 0,
                             FileMode::Output => 1,
                             FileMode::Append => 2,
+                            FileMode::Binary => 4,
                             FileMode::Random => unreachable!("taken above"),
                         };
                         let m = self.iconst(types::I64, m);
@@ -284,21 +285,33 @@ impl FnGen<'_> {
             StmtKind::GetPut {
                 file_num,
                 record,
+                target,
                 is_put,
             } => {
                 let f = self.file_num(file_num);
-                // Record 0 means "the one after the last".
+                // Record/byte 0 means "the one after the last".
                 let r = match record {
                     Some(e) => self.long_arg(e),
                     None => self.iconst(types::I64, 0),
                 };
                 let line = self.iconst(types::I64, i64::from(self.report_line()));
-                let h = if *is_put {
-                    "_rt_file_put"
+                if let Some(lv) = target {
+                    self.gen_get_put_var(f, r, lv, *is_put, line);
                 } else {
-                    "_rt_file_get"
-                };
-                self.call_rt(h, &[f, r, line]);
+                    let h = if *is_put {
+                        "_rt_file_put"
+                    } else {
+                        "_rt_file_get"
+                    };
+                    self.call_rt(h, &[f, r, line]);
+                }
+            }
+
+            StmtKind::Seek { file_num, pos } => {
+                let f = self.file_num(file_num);
+                let p = self.long_arg(pos);
+                let line = self.iconst(types::I64, i64::from(self.report_line()));
+                self.call_rt("_rt_file_seek_set", &[f, p, line]);
             }
 
             StmtKind::Lock {
@@ -442,5 +455,201 @@ impl FnGen<'_> {
             "_rt_file_print_spc"
         };
         self.call_rt(h, &[sink, n]);
+    }
+
+    /// Direct variable/record `GET #n, [pos], var` or `PUT #n, [pos], var`
+    /// using QuickBASIC's packed little-endian binary layout.
+    fn gen_get_put_var(
+        &mut self,
+        file: Value,
+        rec: Value,
+        target: &LValue,
+        is_put: bool,
+        line: Value,
+    ) {
+        let expr = Self::lvalue_expr(target);
+        if let Some(rec_ty) = self.record_type_of(&expr) {
+            let size = self.cg.symbols.packed_size(&rec_ty);
+            let slot_bytes = (size as u32).next_multiple_of(8).max(8);
+            let buf = self.stack_slot(slot_bytes);
+            let buf_ptr = self.addr(Loc::Stack(buf, 0));
+            let len_v = self.iconst(types::I64, size as i64);
+            let rec_ptr = self.record_addr(&expr).expect("sema checked record target");
+            let rec_loc = Loc::Ptr(rec_ptr, 0);
+            if is_put {
+                let mut off = 0i32;
+                self.pack_record(rec_loc, &rec_ty, buf_ptr, &mut off);
+                self.call_rt("_rt_file_write_bytes", &[file, rec, buf_ptr, len_v, line]);
+            } else {
+                self.call_rt("_rt_file_read_bytes", &[file, rec, buf_ptr, len_v, line]);
+                let mut off = 0i32;
+                self.unpack_record(rec_loc, &rec_ty, buf_ptr, &mut off);
+            }
+            return;
+        }
+
+        let place = self.lvalue_place(target);
+        match place {
+            Place::Mem(loc, TypeRef::FixedString(0)) => {
+                // Variable-length string: PUT writes LEN(s$) bytes; GET reads
+                // LEN(s$) bytes into a fresh buffer owned by the slot.
+                let (p, l) = self.load_str(loc);
+                if is_put {
+                    self.call_rt("_rt_file_write_bytes", &[file, rec, p, l, line]);
+                } else {
+                    let fresh = self.call_rt("_rt_space", &[l]);
+                    self.call_rt("_rt_file_read_bytes", &[file, rec, fresh[0], l, line]);
+                    self.assign_str(loc, Val::Str(fresh[0], l));
+                }
+            }
+            Place::Mem(loc, TypeRef::FixedString(w)) => {
+                let len_v = self.iconst(types::I64, w as i64);
+                if is_put {
+                    let (p, _) = self.load_typed(loc, &TypeRef::FixedString(w)).str();
+                    self.call_rt("_rt_file_write_bytes", &[file, rec, p, len_v, line]);
+                } else {
+                    self.own_fixed(loc, w);
+                    let (p, _) = self.load_str(loc);
+                    self.call_rt("_rt_file_read_bytes", &[file, rec, p, len_v, line]);
+                }
+            }
+            place => {
+                let dt = match &place {
+                    Place::Var(_, t) => *t,
+                    Place::Mem(_, t) => DataType::from_type_ref(t),
+                };
+                let size = self.cg.symbols.packed_size(&storage::type_ref_of(dt)) as i64;
+                let buf = self.stack_slot(8);
+                let buf_ptr = self.addr(Loc::Stack(buf, 0));
+                let len_v = self.iconst(types::I64, size);
+                let flags = MemFlagsData::trusted();
+                if is_put {
+                    let v = self.load_place(&place).num();
+                    match dt {
+                        DataType::Integer => {
+                            self.b.ins().istore16(flags, v, buf_ptr, 0);
+                        }
+                        DataType::Long | DataType::Single | DataType::Double => {
+                            self.b.ins().store(flags, v, buf_ptr, 0);
+                        }
+                        DataType::String => unreachable!("handled above"),
+                    }
+                    self.call_rt("_rt_file_write_bytes", &[file, rec, buf_ptr, len_v, line]);
+                } else {
+                    self.call_rt("_rt_file_read_bytes", &[file, rec, buf_ptr, len_v, line]);
+                    let v = match dt {
+                        DataType::Integer => self.b.ins().sload16(types::I32, flags, buf_ptr, 0),
+                        DataType::Long => self.b.ins().load(types::I32, flags, buf_ptr, 0),
+                        DataType::Single => self.b.ins().load(types::F32, flags, buf_ptr, 0),
+                        DataType::Double => self.b.ins().load(types::F64, flags, buf_ptr, 0),
+                        DataType::String => unreachable!("handled above"),
+                    };
+                    self.store_place(&place, Val::Num(dt, v));
+                }
+            }
+        }
+    }
+
+    /// Pack a `TYPE` record from `src` into contiguous little-endian bytes at
+    /// `buf_ptr + *off`.
+    fn pack_record(&mut self, src: Loc, ty: &TypeRef, buf_ptr: Value, off: &mut i32) {
+        let flags = MemFlagsData::trusted();
+        match ty {
+            TypeRef::Integer => {
+                let v = self.load_val(DataType::Integer, src).num();
+                self.b.ins().istore16(flags, v, buf_ptr, *off);
+                *off += 2;
+            }
+            TypeRef::Long => {
+                let v = self.load_val(DataType::Long, src).num();
+                self.b.ins().store(flags, v, buf_ptr, *off);
+                *off += 4;
+            }
+            TypeRef::Single => {
+                let v = self.load_val(DataType::Single, src).num();
+                self.b.ins().store(flags, v, buf_ptr, *off);
+                *off += 4;
+            }
+            TypeRef::Double => {
+                let v = self.load_val(DataType::Double, src).num();
+                self.b.ins().store(flags, v, buf_ptr, *off);
+                *off += 8;
+            }
+            TypeRef::FixedString(w) => {
+                let (p, _) = self.load_typed(src, &TypeRef::FixedString(*w)).str();
+                let dst = self.b.ins().iadd_imm_s(buf_ptr, i64::from(*off));
+                let n = self.iconst(types::I64, *w as i64);
+                self.call("memcpy", &[dst, p, n]);
+                *off += *w as i32;
+            }
+            TypeRef::Record(name) => {
+                let fields: Vec<(i32, TypeRef)> = self
+                    .cg
+                    .symbols
+                    .records
+                    .get(crate::lexer::normalized(name))
+                    .map(|r| {
+                        r.fields
+                            .iter()
+                            .map(|(_, f)| (f.word, f.ty.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (word, fty) in fields {
+                    self.pack_record(src.offset(8 * word), &fty, buf_ptr, off);
+                }
+            }
+        }
+    }
+
+    /// Unpack contiguous little-endian bytes at `buf_ptr + *off` into a `TYPE`
+    /// record at `dst`.
+    fn unpack_record(&mut self, dst: Loc, ty: &TypeRef, buf_ptr: Value, off: &mut i32) {
+        let flags = MemFlagsData::trusted();
+        match ty {
+            TypeRef::Integer => {
+                let v = self.b.ins().sload16(types::I32, flags, buf_ptr, *off);
+                self.store_num(DataType::Integer, v, dst);
+                *off += 2;
+            }
+            TypeRef::Long => {
+                let v = self.b.ins().load(types::I32, flags, buf_ptr, *off);
+                self.store_num(DataType::Long, v, dst);
+                *off += 4;
+            }
+            TypeRef::Single => {
+                let v = self.b.ins().load(types::F32, flags, buf_ptr, *off);
+                self.store_num(DataType::Single, v, dst);
+                *off += 4;
+            }
+            TypeRef::Double => {
+                let v = self.b.ins().load(types::F64, flags, buf_ptr, *off);
+                self.store_num(DataType::Double, v, dst);
+                *off += 8;
+            }
+            TypeRef::FixedString(w) => {
+                let p = self.b.ins().iadd_imm_s(buf_ptr, i64::from(*off));
+                let l = self.iconst(types::I64, *w as i64);
+                self.assign_str(dst, Val::Str(p, l));
+                *off += *w as i32;
+            }
+            TypeRef::Record(name) => {
+                let fields: Vec<(i32, TypeRef)> = self
+                    .cg
+                    .symbols
+                    .records
+                    .get(crate::lexer::normalized(name))
+                    .map(|r| {
+                        r.fields
+                            .iter()
+                            .map(|(_, f)| (f.word, f.ty.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (word, fty) in fields {
+                    self.unpack_record(dst.offset(8 * word), &fty, buf_ptr, off);
+                }
+            }
+        }
     }
 }

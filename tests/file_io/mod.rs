@@ -1051,7 +1051,7 @@ CLOSE 1
     assert_eq!(crate::common::lines(&output), &["5  10", "rec"]);
 
     let err = crate::common::compile_only("OPEN \"X\", 1, \"f\"\n").unwrap_err();
-    assert!(err.contains("not O, I, A or R"), "got: {}", err.stderr);
+    assert!(err.contains("not O, I, A, R or B"), "got: {}", err.stderr);
 }
 
 /// An empty field between commas reads as 0 or "", and the field after it is
@@ -1278,6 +1278,102 @@ RESUME NEXT
             "from-shell",
             "badsleep 5",
             "full 67",
+        ]
+    );
+}
+
+/// QuickBASIC binary and record I/O: OPEN FOR BINARY, default-mode OPEN AS #n,
+/// SEEK statement & SEEK() function, GET/PUT #n, [pos], var (scalars, fixed &
+/// variable strings, nested TYPE records), LEN(var), and LSET/RSET on DEFSTR /
+/// DIM AS STRING.
+#[test]
+fn test_quickbasic_binary_and_record_file_io() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+TYPE Meta
+    Tag AS STRING * 4
+    Flags AS INTEGER
+END TYPE
+TYPE Item
+    Id AS LONG
+    Price AS DOUBLE
+    Score AS SINGLE
+    Info AS Meta
+END TYPE
+
+DIM A AS Item
+DIM B AS Item
+DIM I%
+DIM L&
+DIM S!
+DIM D#
+PRINT LEN(I%); LEN(L&); LEN(S!); LEN(D#); LEN(A)
+
+' Default-mode OPEN (RANDOM) with LEN = LEN(A) and direct TYPE GET/PUT.
+A.Id = 100001
+A.Price = 19.75
+A.Score = 3.5!
+A.Info.Tag = "BOOK"
+A.Info.Flags = -7
+
+OPEN "items.dat" AS #1 LEN = LEN(A)
+PUT #1, 2, A
+PUT #1, 1, A
+PRINT "seek_after_put"; SEEK(1); LOC(1)
+SEEK #1, 2
+PRINT "seek_after_seek"; SEEK(1)
+GET #1, , B
+CLOSE #1
+PRINT B.Id; B.Price; B.Score; B.Info.Tag; B.Info.Flags
+
+' OPEN FOR BINARY: direct scalars, variable-length strings, SEEK, LOC, LOF.
+OPEN "bin.dat" FOR BINARY AS #2
+X% = 12345
+Y& = -987654
+S$ = "Hello!"
+PUT #2, 1, X%
+PUT #2, , Y&
+PUT #2, , S$
+PRINT "bin_pos"; SEEK(2); LOC(2); LOF(2)
+
+SEEK #2, 1
+X2% = 0: Y2& = 0: S2$ = SPACE$(6)
+GET #2, , X2%
+GET #2, , Y2&
+GET #2, , S2$
+' Random byte offset read inside the string.
+PART$ = SPACE$(3)
+GET #2, 7, PART$
+CLOSE #2
+PRINT X2%; Y2&; S2$; "|"; PART$
+
+' LSET/RSET/FIELD on DIM AS STRING (without `$` suffix).
+DIM Fld AS STRING
+OPEN "fstr.dat" FOR RANDOM AS #3 LEN = 6
+FIELD #3, 6 AS Fld
+LSET Fld = "AB"
+PUT #3, 1
+RSET Fld = "XY"
+PUT #3, 2
+GET #3, 1
+PRINT "["; Fld; "]";
+GET #3, 2
+PRINT "["; Fld; "]"
+CLOSE #3
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec![
+            "2  4  4  8  22",
+            "seek_after_put 2  1",
+            "seek_after_seek 2",
+            "100001  19.75  3.5 BOOK-7",
+            "bin_pos 13  12  12",
+            "12345 -987654 Hello!|Hel",
+            "[AB    ][    XY]",
         ]
     );
 }

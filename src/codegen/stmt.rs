@@ -229,6 +229,7 @@ impl FnGen<'_> {
             | StmtKind::Field { .. }
             | StmtKind::SetField { .. }
             | StmtKind::GetPut { .. }
+            | StmtKind::Seek { .. }
             | StmtKind::Lock { .. }
             | StmtKind::Locate { .. }
             | StmtKind::Color { .. }
@@ -620,7 +621,7 @@ impl FnGen<'_> {
     /// The record type an lvalue expression denotes, if it denotes a whole
     /// record: a record variable, an element of an array of records, or a
     /// field that is itself a record.
-    fn record_type_of(&self, e: &Expr) -> Option<TypeRef> {
+    pub(super) fn record_type_of(&self, e: &Expr) -> Option<TypeRef> {
         let ty = match e {
             Expr::Variable(n) => self.typed_var(n)?,
             Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {

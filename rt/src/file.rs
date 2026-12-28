@@ -34,6 +34,7 @@ const INPUT: i64 = 0;
 const OUTPUT: i64 = 1;
 const APPEND: i64 = 2;
 const RANDOM: i64 = 3;
+const BINARY: i64 = 4;
 
 /// PRINT lays a line out in zones this wide; a comma moves to the next one.
 const PRINT_ZONE: i64 = 14;
@@ -673,17 +674,25 @@ fn str_of(s: &'static [u8]) -> Str {
 }
 
 export! {
-    /// OPEN name FOR INPUT/OUTPUT/APPEND AS #n; `mode` 0, 1 or 2.
+    /// OPEN name FOR INPUT/OUTPUT/APPEND/BINARY AS #n; `mode` 0, 1, 2 or 4.
     fn _rt_file_open(name: *const u8, len: i64, mode: i64, n: i64) {
         let Some(cname) = open_name(Str { ptr: name, len: len as usize }, n) else {
             return;
         };
-        let how: &[u8] = match mode {
-            INPUT => b"rb\0",
-            OUTPUT => b"wb\0",
-            _ => b"ab\0",
+        let f = if mode == BINARY {
+            let mut h = unsafe { sys::open(cname, c"r+b".as_ptr()) };
+            if h.is_null() {
+                h = unsafe { sys::open(cname, c"w+b".as_ptr()) };
+            }
+            h
+        } else {
+            let how: &[u8] = match mode {
+                INPUT => b"rb\0",
+                OUTPUT => b"wb\0",
+                _ => b"ab\0",
+            };
+            unsafe { sys::open(cname, how.as_ptr().cast()) }
         };
-        let f = unsafe { sys::open(cname, how.as_ptr().cast()) };
         // A failed open used to be stored anyway, so the program carried on
         // with a NULL handle.
         if f.is_null() {
@@ -701,6 +710,9 @@ export! {
             return;
         }
         bind(n as usize, f, mode);
+        if mode == BINARY {
+            files().reclen[n as usize % FILES] = 1;
+        }
     }
 
     /// OPEN name FOR RANDOM AS #n LEN = reclen.
@@ -892,7 +904,8 @@ export! {
     }
 
     /// LOC(n): for a random file the last record read or written; for a
-    /// sequential one the position in 128-byte blocks, as GW-BASIC counts.
+    /// binary file the current byte offset; for a sequential one the position
+    /// in 128-byte blocks, as GW-BASIC counts.
     fn _rt_file_loc(n: i64) -> f64 {
         let Some(i) = slot(n) else { return 0.0 };
         if !random_buf(n).is_null() {
@@ -904,7 +917,209 @@ export! {
         }
         match unsafe { sys::tell(f) } {
             pos if pos < 0 => 0.0,
+            pos if files().mode[i] == BINARY => pos as f64,
             pos => (pos / 128) as f64,
+        }
+    }
+
+    /// SEEK #n, pos: position file `n` at 1-based record (RANDOM) or 1-based
+    /// byte offset (BINARY / sequential).
+    fn _rt_file_seek_set(n: i64, pos: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        if pos < 1 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let t = files();
+        if t.mode[i] == RANDOM {
+            let Some(off) = (pos - 1).checked_mul(t.reclen[i]) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            // Next GET/PUT without a record number uses recnum + 1 == pos.
+            t.recnum[i] = pos - 1;
+        } else if unsafe { sys::seek(f, pos - 1, sys::SEEK_SET) } < 0 {
+            raise(&error::_err_access[..], line);
+        }
+    }
+
+    /// SEEK(n): next 1-based record (RANDOM) or 1-based byte offset.
+    fn _rt_file_seek_get(n: i64) -> f64 {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], 0);
+            return 0.0;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], 0);
+            return 0.0;
+        }
+        let t = files();
+        if t.mode[i] == RANDOM {
+            (t.recnum[i] + 1) as f64
+        } else {
+            match unsafe { sys::tell(f) } {
+                pos if pos < 0 => 1.0,
+                pos => (pos + 1) as f64,
+            }
+        }
+    }
+
+    /// GET #n, [rec], var: read `len` raw bytes into `dst` (RANDOM or BINARY),
+    /// zero-padding any bytes past EOF.
+    fn _rt_file_read_bytes(n: i64, rec: i64, dst: *mut u8, len: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        let t = files();
+        let mode = t.mode[i];
+        if mode != RANDOM && mode != BINARY {
+            raise(&error::_err_badmode[..], line);
+            return;
+        }
+        if rec < 0 || len < 0 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let nbytes = len as usize;
+        if mode == RANDOM {
+            let reclen = t.reclen[i];
+            if len > reclen {
+                raise(&error::_err_fieldovf[..], line);
+                return;
+            }
+            let r = if rec > 0 {
+                rec
+            } else {
+                match t.recnum[i].checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        raise(&error::_err_overflow[..], line);
+                        return;
+                    }
+                }
+            };
+            let Some(off) = (r - 1).checked_mul(reclen) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            t.recnum[i] = r;
+        } else if rec > 0 {
+            if unsafe { sys::seek(f, rec - 1, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+        } else {
+            // ANSI C requires a positioning call between write and read on "r+b".
+            let _ = unsafe { sys::seek(f, 0, sys::SEEK_CUR) };
+        }
+        if nbytes == 0 || dst.is_null() {
+            return;
+        }
+        let got = unsafe { sys::fread(dst.cast(), 1, nbytes, f) };
+        if got < nbytes {
+            unsafe { ptr::write_bytes(dst.add(got), 0, nbytes - got) };
+        }
+    }
+
+    /// PUT #n, [rec], var: write `len` raw bytes from `src` (RANDOM or BINARY).
+    fn _rt_file_write_bytes(n: i64, rec: i64, src: *const u8, len: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        let t = files();
+        let mode = t.mode[i];
+        if mode != RANDOM && mode != BINARY {
+            raise(&error::_err_badmode[..], line);
+            return;
+        }
+        if rec < 0 || len < 0 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let nbytes = len as usize;
+        if mode == RANDOM {
+            let reclen = t.reclen[i];
+            if len > reclen {
+                raise(&error::_err_fieldovf[..], line);
+                return;
+            }
+            let r = if rec > 0 {
+                rec
+            } else {
+                match t.recnum[i].checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        raise(&error::_err_overflow[..], line);
+                        return;
+                    }
+                }
+            };
+            let Some(off) = (r - 1).checked_mul(reclen) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            t.recnum[i] = r;
+            if nbytes > 0 && !src.is_null() {
+                unsafe { sys::fwrite(src.cast(), 1, nbytes, f) };
+            }
+            // Pad remainder of the fixed-length record with zero bytes.
+            let pad = (reclen as usize).saturating_sub(nbytes);
+            if pad > 0 {
+                let zeros = [0u8; 64];
+                let mut left = pad;
+                while left > 0 {
+                    let chunk = left.min(zeros.len());
+                    unsafe { sys::fwrite(zeros.as_ptr().cast(), 1, chunk, f) };
+                    left -= chunk;
+                }
+            }
+            unsafe { sys::fflush(f) };
+        } else {
+            if rec > 0 {
+                if unsafe { sys::seek(f, rec - 1, sys::SEEK_SET) } < 0 {
+                    raise(&error::_err_access[..], line);
+                    return;
+                }
+            } else {
+                let _ = unsafe { sys::seek(f, 0, sys::SEEK_CUR) };
+            }
+            if nbytes > 0 && !src.is_null() {
+                unsafe { sys::fwrite(src.cast(), 1, nbytes, f) };
+            }
+            unsafe { sys::fflush(f) };
         }
     }
 

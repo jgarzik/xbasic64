@@ -699,6 +699,7 @@ impl Parser {
                     "FIELD" if self.next_is_file_number(n) => self.parse_field(),
                     "GET" if self.next_is_file_number(n) => self.parse_get_put(false),
                     "PUT" if self.next_is_file_number(n) => self.parse_get_put(true),
+                    "SEEK" if self.next_is_file_number(n) => self.parse_seek(),
                     "LOCK" if self.next_is_file_number(n) => self.parse_lock(false),
                     "UNLOCK" if self.next_is_file_number(n) => self.parse_lock(true),
                     "CALL" if self.next_is_ident() => self.parse_call(),

@@ -1615,7 +1615,7 @@ fn test_diagnostics_quote_source_spelling() {
         ("X = )\n", "unexpected ) in an expression"),
         (
             "OPEN \"f\" FOR BOGUS AS #1\n",
-            "expected INPUT, OUTPUT, APPEND or RANDOM, got identifier 'BOGUS'",
+            "expected INPUT, OUTPUT, APPEND, RANDOM or BINARY, got identifier 'BOGUS'",
         ),
     ];
     for (source, expected) in cases {

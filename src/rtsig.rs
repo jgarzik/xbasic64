@@ -153,6 +153,12 @@ pub static HELPERS: &[RtHelper] = &[
     // (file, record, line)
     fallible(h("_rt_file_get", &[I64, I64, I64], &[])),
     fallible(h("_rt_file_put", &[I64, I64, I64], &[])),
+    // (file, record_or_byte, buf_ptr, byte_len, line)
+    fallible(h("_rt_file_read_bytes", &[I64, I64, I64, I64, I64], &[])),
+    fallible(h("_rt_file_write_bytes", &[I64, I64, I64, I64, I64], &[])),
+    // SEEK #n, pos (file, pos, line) and SEEK(n)
+    fallible(h("_rt_file_seek_set", &[I64, I64, I64], &[])),
+    fallible(h("_rt_file_seek_get", &[I64], &[F64])),
     // (file, first record, last record, line)
     fallible(h("_rt_lock", &[I64, I64, I64, I64], &[])),
     fallible(h("_rt_unlock", &[I64, I64, I64, I64], &[])),

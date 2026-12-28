@@ -94,6 +94,7 @@ const BUILTINS: &[(&str, usize, usize)] = &[
     ("RIGHT$", 2, 2),
     ("RTRIM$", 1, 1),
     ("RND", 0, 1),
+    ("SEEK", 1, 1),
     ("SGN", 1, 1),
     ("SPC", 1, 1),
     ("SIN", 1, 1),
@@ -449,6 +450,23 @@ impl Symbols {
         }
     }
 
+    /// Packed QuickBASIC on-disk byte size of a declared type (for `LEN(var)`
+    /// and direct `GET`/`PUT` serialization): INTEGER=2, LONG=4, SINGLE=4,
+    /// DOUBLE=8, STRING*n=n, TYPE=sum of field packed sizes.
+    pub fn packed_size(&self, ty: &TypeRef) -> usize {
+        match ty {
+            TypeRef::Integer => 2,
+            TypeRef::Long | TypeRef::Single => 4,
+            TypeRef::Double => 8,
+            TypeRef::FixedString(w) => *w,
+            TypeRef::Record(name) => self
+                .records
+                .get(normalized(name))
+                .map(|r| r.fields.iter().map(|(_, f)| self.packed_size(&f.ty)).sum())
+                .unwrap_or(0),
+        }
+    }
+
     /// Look up a variable's declared type, preferring the current scope.
     pub fn typed_var(&self, scope: &Scope, name: &str) -> Option<&TypeRef> {
         let upper = name.to_uppercase();
@@ -694,10 +712,20 @@ pub(crate) fn for_each_expr<'a>(stmt: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
             f(value);
         }
         StmtKind::GetPut {
-            file_num, record, ..
+            file_num,
+            record,
+            target,
+            ..
         } => {
             f(file_num);
             record.iter().for_each(&mut *f);
+            if let Some(t) = target {
+                lvalue(t, f);
+            }
+        }
+        StmtKind::Seek { file_num, pos } => {
+            f(file_num);
+            f(pos);
         }
         StmtKind::Lock {
             file_num, range, ..
@@ -881,10 +909,20 @@ pub(crate) fn for_each_expr_mut(stmt: &mut Stmt, f: &mut impl FnMut(&mut Expr)) 
             f(value);
         }
         StmtKind::GetPut {
-            file_num, record, ..
+            file_num,
+            record,
+            target,
+            ..
         } => {
             f(file_num);
             record.iter_mut().for_each(&mut *f);
+            if let Some(t) = target {
+                lvalue(t, f);
+            }
+        }
+        StmtKind::Seek { file_num, pos } => {
+            f(file_num);
+            f(pos);
         }
         StmtKind::Lock {
             file_num, range, ..
