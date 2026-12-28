@@ -1515,7 +1515,7 @@ impl<'a> FnGen<'a> {
     /// of the difference with itself say so, with no constant to load: the
     /// `|v| >= inf` form this replaced rebuilt both its mask and infinity in
     /// every iteration of a loop.
-    fn check_float(&mut self, v: Value, _ty: DataType) {
+    fn check_float(&mut self, v: Value) {
         if !self.cg.opts.checks {
             return;
         }

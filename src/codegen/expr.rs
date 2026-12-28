@@ -208,7 +208,7 @@ impl FnGen<'_> {
             (DataType::Single, DataType::Double) => self.b.ins().fpromote(types::F64, x),
             (DataType::Double, DataType::Single) => {
                 let s = self.b.ins().fdemote(types::F32, x);
-                self.check_float(s, DataType::Single);
+                self.check_float(s);
                 s
             }
             (DataType::Single | DataType::Double, DataType::Integer | DataType::Long) => {
@@ -462,7 +462,7 @@ impl FnGen<'_> {
                         BinaryOp::Sub => self.b.ins().fsub(l, r),
                         _ => self.b.ins().fmul(l, r),
                     };
-                    self.check_float(v, work);
+                    self.check_float(v);
                     v
                 }
             }
@@ -479,7 +479,7 @@ impl FnGen<'_> {
                     self.raise_if(z, RtError::DivideByZero);
                 }
                 let v = self.b.ins().fdiv(l, r);
-                self.check_float(v, DataType::Double);
+                self.check_float(v);
                 v
             }
             BinaryOp::IntDiv | BinaryOp::Mod => {
@@ -542,7 +542,7 @@ impl FnGen<'_> {
             let nan = self.b.ins().fcmp(FloatCC::Unordered, v, v);
             self.raise_if(nan, RtError::Domain);
         }
-        self.check_float(v, DataType::Double);
+        self.check_float(v);
         v
     }
 

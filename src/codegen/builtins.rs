@@ -52,7 +52,7 @@ impl FnGen<'_> {
                 let r = self.call(f, &[x])[0];
                 // EXP is the one that can exceed DOUBLE's range.
                 if upper == "EXP" {
-                    self.check_float(r, DataType::Double);
+                    self.check_float(r);
                 }
                 double(r)
             }

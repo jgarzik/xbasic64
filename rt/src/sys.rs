@@ -329,7 +329,7 @@ mod unix {
         fn fstat(fd: c_int, buf: *mut core::ffi::c_void) -> c_int;
     }
 
-    pub fn errno() -> c_int {
+    fn errno() -> c_int {
         #[cfg(not(target_vendor = "apple"))]
         let p = unsafe { __errno_location() };
         #[cfg(target_vendor = "apple")]
@@ -488,7 +488,6 @@ mod windows {
 
     unsafe extern "C" {
         fn _fsopen(name: *const c_char, mode: *const c_char, share: c_int) -> *mut FILE;
-        fn _errno() -> *mut c_int;
         fn __doserrno() -> *mut u32;
         fn _fileno(f: *mut FILE) -> c_int;
         fn _get_osfhandle(fd: c_int) -> isize;
@@ -525,10 +524,6 @@ mod windows {
 
     pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
-
-    pub fn errno() -> c_int {
-        unsafe { *_errno() }
-    }
 
     /// fseek with a 64-bit offset.
     ///
@@ -654,11 +649,11 @@ mod windows {
 }
 
 #[cfg(unix)]
-pub use unix::{errno, is_directory, lock, open, open_failure, seek, tell};
+pub use unix::{is_directory, lock, open, open_failure, seek, tell};
 #[cfg(windows)]
 pub use windows::{
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
     SetConsoleMode, binary_mode,
 };
 #[cfg(windows)]
-pub use windows::{errno, is_directory, lock, open, open_failure, seek, tell};
+pub use windows::{is_directory, lock, open, open_failure, seek, tell};

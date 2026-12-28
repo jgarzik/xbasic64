@@ -1,14 +1,15 @@
 //! Signatures of the runtime helpers that generated code calls
 //!
-//! The runtime is hand-written assembly, so nothing but its comments states what
-//! a helper takes and returns. This table states it once, in a form a code
-//! generator can use: a backend that builds calls from signatures (rather than
-//! by placing values in registers itself) needs exactly this, and the `fallible`
-//! flag tells any backend which calls an `ON ERROR` handler can interrupt.
+//! This table states the signature of every `rt/` helper generated code calls,
+//! whether it can raise a trappable runtime error (`fallible`), whether it
+//! never returns (`noreturn`), and whether its string result is a fresh heap
+//! allocation (`fresh`). Unit tests read a static call graph from `rt/src` to
+//! verify that `fallible` and `fresh` stay in sync with the runtime.
 //!
-//! Every helper follows its platform's standard C ABI for the types listed, so
-//! one signature serves both System V and Win64. A string result is a (pointer,
-//! length) pair, which both ABIs return in `rax:rdx`.
+//! On x86-64 every helper uses the System V ABI (even on Windows) so a string
+//! result returns in two registers (`rax:rdx`), matching Cranelift's two-value
+//! return; on aarch64 the platform C convention already returns two words in
+//! two registers.
 //!
 //! Integer arguments are all listed as `I64`, because codegen always fills the
 //! whole register and some helpers read all of it; a helper that only reads
@@ -40,9 +41,9 @@ pub struct RtHelper {
     pub rets: &'static [Ty],
     /// Whether the helper can raise a trappable runtime error.
     ///
-    /// Conservative: true when some path through the helper, in either
-    /// runtime tree, reaches `_rt_error`. A test recomputes this from the
-    /// assembly, so it cannot drift from the code.
+    /// True when some path through the helper in `rt/src` reaches
+    /// `raise_with_code`. A test recomputes this from the runtime sources so
+    /// it cannot drift from the code.
     pub fallible: bool,
     /// Whether the helper never returns. Set for helpers that end the
     /// program; `_rt_error` is not one of them, since it returns when a

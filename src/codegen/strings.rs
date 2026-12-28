@@ -27,7 +27,7 @@
 
 use super::*;
 use crate::lexer::normalized;
-use crate::sema::for_each_expr_mut;
+use crate::sema::for_each_expr;
 
 impl FnGen<'_> {
     /// `v` as a string this code owns: a temporary taken over, or a copy.
@@ -209,16 +209,14 @@ impl FnGen<'_> {
 
     /// Whether `stmt`'s own expressions call a user FUNCTION.
     pub(super) fn calls_user_function(&self, stmt: &Stmt) -> bool {
-        let mut copy = ssa::shallow(stmt);
-        let mut exprs = Vec::new();
-        for_each_expr_mut(&mut copy, &mut |e: &mut Expr| exprs.push(e.clone()));
+        let mut exprs: Vec<&Expr> = Vec::new();
+        for_each_expr(stmt, &mut |e| exprs.push(e));
         let procs = &self.cg.symbols.procs;
         let is_fn = |n: &str| procs.get(&n.to_uppercase()).is_some_and(|p| p.is_function);
         while let Some(e) = exprs.pop() {
             match e {
                 Expr::Variable(n) => {
-                    if is_fn(&n) && self.current_proc.as_deref() != Some(n.to_uppercase().as_str())
-                    {
+                    if is_fn(n) && self.current_proc.as_deref() != Some(n.to_uppercase().as_str()) {
                         return true;
                     }
                 }
@@ -227,17 +225,17 @@ impl FnGen<'_> {
                     name,
                     indices: args,
                 } => {
-                    if is_fn(&name) {
+                    if is_fn(name) {
                         return true;
                     }
-                    exprs.extend(args);
+                    exprs.extend(args.iter());
                 }
-                Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(*operand),
+                Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(operand),
                 Expr::Binary { left, right, .. } => {
-                    exprs.push(*left);
-                    exprs.push(*right);
+                    exprs.push(left);
+                    exprs.push(right);
                 }
-                Expr::Field { base, .. } => exprs.push(*base),
+                Expr::Field { base, .. } => exprs.push(base),
                 Expr::Literal(_) => {}
             }
         }

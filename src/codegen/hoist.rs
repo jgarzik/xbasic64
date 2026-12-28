@@ -29,7 +29,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::sema::{for_each_expr_mut, walk_stmts};
+use crate::sema::{for_each_expr, walk_stmts};
 
 /// An array's descriptor words, as `Variable`s: the pointer, a count per
 /// dimension, and a lower bound per dimension when it has them.
@@ -49,7 +49,7 @@ impl FnGen<'_> {
         }
         let mut clean = true;
         let mut names: Vec<String> = Vec::new();
-        let mut exprs: Vec<Expr> = cond.into_iter().cloned().collect();
+        let mut exprs: Vec<&Expr> = cond.into_iter().collect();
         walk_stmts(body, &mut |stmt: &Stmt| {
             let mut indexed = |lv: &LValue| {
                 if lv.indices.is_some() {
@@ -93,8 +93,7 @@ impl FnGen<'_> {
                 | StmtKind::SetField { target, .. } => indexed(target),
                 _ => {}
             }
-            let mut copy = ssa::shallow(stmt);
-            for_each_expr_mut(&mut copy, &mut |e: &mut Expr| exprs.push(e.clone()));
+            for_each_expr(stmt, &mut |e| exprs.push(e));
         });
 
         // A FUNCTION's own name, inside it, is its result, not a call.
@@ -105,10 +104,10 @@ impl FnGen<'_> {
         };
         while let Some(e) = exprs.pop() {
             match e {
-                Expr::Variable(n) => clean &= !calls(&n),
+                Expr::Variable(n) => clean &= !calls(n),
                 Expr::FnCall { name, args } => {
                     clean &= !procs.contains_key(&name.to_uppercase());
-                    exprs.extend(args);
+                    exprs.extend(args.iter());
                 }
                 Expr::ArrayAccess { name, indices } => {
                     if procs.contains_key(&name.to_uppercase()) {
@@ -116,14 +115,14 @@ impl FnGen<'_> {
                     } else {
                         names.push(name.to_uppercase());
                     }
-                    exprs.extend(indices);
+                    exprs.extend(indices.iter());
                 }
-                Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(*operand),
+                Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(operand),
                 Expr::Binary { left, right, .. } => {
-                    exprs.push(*left);
-                    exprs.push(*right);
+                    exprs.push(left);
+                    exprs.push(right);
                 }
-                Expr::Field { base, .. } => exprs.push(*base),
+                Expr::Field { base, .. } => exprs.push(base),
                 Expr::Literal(_) => {}
             }
         }

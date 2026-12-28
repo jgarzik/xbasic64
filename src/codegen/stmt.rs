@@ -912,7 +912,7 @@ impl FnGen<'_> {
             }
             _ => {
                 let r = self.b.ins().fadd(c, stepv);
-                self.check_float(r, ct);
+                self.check_float(r);
                 r
             }
         };

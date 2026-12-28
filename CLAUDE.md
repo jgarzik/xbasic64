@@ -43,10 +43,14 @@ Source → Lexer → Parser → Sema → CodeGen → Object → Executable
 ### Source Files (`src/`)
 
 - **lexer.rs** - Tokenizer handling case-insensitive keywords, line numbers, type suffixes (`%`, `&`, `!`, `#`, `$`), and BASIC literals
-- **parser.rs** - Recursive descent parser producing an AST; handles expression precedence via Pratt parsing
-- **sema.rs** - Semantic analysis: builds the symbol table (procedures, arrays,
-  records, constants, labels) and reports errors with a source line, so codegen
-  never has to guess what a name means
+- **parser/** - Recursive descent parser producing an AST (`mod.rs` dispatch,
+  `ast.rs` types/errors, `expr.rs` Pratt parser, `stmt.rs` control/assign,
+  `io.rs` console/file statements, `decl.rs` declarations/procedures, `tests.rs`)
+- **sema/** - Semantic analysis (`mod.rs` symbols/tables/walkers, `def_type.rs`
+  `DEF*` rewriting, `collect.rs` symbol collection & `CONST` folding, `check.rs`
+  statement & call validation, `expr.rs` expression typing): builds the symbol
+  table (procedures, arrays, records, constants, labels) and reports errors with
+  a source line, so codegen never has to guess what a name means
 - **codegen/** - Lowers the AST to Cranelift IR with a `FunctionBuilder`, one
   function at a time (`FnGen`), into an `ObjectModule` (`CodeGen`): `storage.rs`
   (where names live), `ssa.rs` (which scalars live in SSA values), `hoist.rs`
