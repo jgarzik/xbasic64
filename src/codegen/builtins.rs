@@ -171,7 +171,7 @@ impl FnGen<'_> {
                 let x = self.gen_double(&args[0]);
                 let zero = self.f64const(0.0);
                 let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, zero);
-                let lt = self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, x, zero);
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, x, zero);
                 let gt = self.b.ins().uextend(types::I32, gt);
                 let lt = self.b.ins().uextend(types::I32, lt);
                 let s = self.b.ins().isub(gt, lt);

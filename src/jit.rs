@@ -41,24 +41,31 @@ const ARENA_MAX: usize = 1 << 30;
 /// Compile `program` and run it; returns only if it cannot be compiled.
 pub fn run(program: &Program, symbols: &Symbols, opts: Options) -> String {
     let mut arena = ARENA_START;
-    let lowered = loop {
+    let (module, main_id) = loop {
         let module = match new_module(arena) {
             Ok(m) => m,
             Err(e) => return e,
         };
-        match codegen::lower(program, symbols.clone(), opts, module, false, false) {
-            Ok(l) => break l,
+        let mut lowered = match codegen::lower(program, symbols.clone(), opts, module, false, false)
+        {
+            Ok(l) => l,
             // Lowering defines each function as it goes, so a full arena
             // shows as an error part-way; lower again into a larger one.
-            Err(e) if e.contains("exhausted") && arena < ARENA_MAX => arena *= 2,
+            Err(e) if e.contains("exhausted") && arena < ARENA_MAX => {
+                arena *= 2;
+                continue;
+            }
             Err(e) => return e,
+        };
+        match lowered.module.finalize_definitions() {
+            Ok(()) => break (lowered.module, lowered.main),
+            Err(e) if e.to_string().contains("exhausted") && arena < ARENA_MAX => {
+                arena *= 2;
+            }
+            Err(e) => return e.to_string(),
         }
     };
-    let mut module = lowered.module;
-    if let Err(e) = module.finalize_definitions() {
-        return e.to_string();
-    }
-    let main = module.get_finalized_function(lowered.main);
+    let main = module.get_finalized_function(main_id);
     // `main` has the platform's C convention: `codegen::lower` declares it
     // with the target's default, as an executable's C runtime calls it.
     let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(main) };

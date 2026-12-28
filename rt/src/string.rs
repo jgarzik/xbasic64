@@ -277,10 +277,10 @@ export! {
     /// changes. A start below 1 writes nothing. Copied a byte at a time,
     /// forward, so a source overlapping the target reads what was written.
     fn _rt_mid_assign(dst: *mut u8, dst_len: i64, start: i64, count: i64, src: *const u8, src_len: i64) {
-        let count = clamp(count, src_len as usize);
-        if start < 1 {
+        if start < 1 || dst_len <= 0 || src_len <= 0 || dst.is_null() || src.is_null() {
             return;
         }
+        let count = clamp(count, src_len as usize);
         let from = (start - 1) as usize;
         for i in 0..count {
             let at = from.wrapping_add(i);

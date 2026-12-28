@@ -440,8 +440,13 @@ impl FnGen<'_> {
                     Some(_) => None,
                 };
                 let s = self.gen_i64(start);
+                self.check_range(s, 1, None, RtError::Domain);
                 let n = match len {
-                    Some(e) => self.gen_i64(e),
+                    Some(e) => {
+                        let n = self.gen_i64(e);
+                        self.check_range(n, 0, None, RtError::Domain);
+                        n
+                    }
                     // No length given: replace as much as the value provides.
                     None => self.iconst(types::I64, 0x7FFF_FFFF),
                 };
@@ -905,7 +910,11 @@ impl FnGen<'_> {
                 self.check(of, RtError::Overflow);
                 r
             }
-            _ => self.b.ins().fadd(c, stepv),
+            _ => {
+                let r = self.b.ins().fadd(c, stepv);
+                self.check_float(r, ct);
+                r
+            }
         };
         self.store_place(&place, Val::Num(ct, next));
         self.b.ins().jump(head, &[]);
@@ -962,6 +971,12 @@ impl FnGen<'_> {
                 }
                 self.b.ins().jump(next, &[]);
                 self.switch_sealed(body_b);
+            }
+            // Free the selector string before entering the matching CASE body:
+            // no later CASE will ever compare against it, so early exits
+            // (EXIT FOR/DO/SUB, GOTO, RETURN, RESUME) cannot leak it.
+            if is_string {
+                self.free_slot_str(Loc::Stack(slot, 0));
             }
             self.gen_body(body);
             self.b.ins().jump(end, &[]);

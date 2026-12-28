@@ -480,10 +480,11 @@ fn line_input(n: i64) -> &'static [u8] {
     &buf[..len]
 }
 
-/// `bytes` with a NUL, in NAME_BUF; None when too long to name a file.
+/// `bytes` with a NUL, in NAME_BUF; None when too long or containing an
+/// embedded NUL (which would otherwise truncate the filename in libc).
 fn c_name(bytes: &[u8]) -> Option<*const c_char> {
     let buf = unsafe { NAME_BUF.get() };
-    if bytes.len() >= NAME_CAP {
+    if bytes.len() >= NAME_CAP || bytes.contains(&0) {
         return None;
     }
     buf[..bytes.len()].copy_from_slice(bytes);
@@ -535,6 +536,8 @@ fn bind(n: usize, f: *mut FILE, mode: i64) {
     t.mode[n] = mode;
     t.width[n] = 0;
     t.col[n] = 0;
+    t.reclen[n] = 0;
+    t.recnum[n] = 0;
 }
 
 /// Seek file `n` to record `rec` (0 = the one after the last) for GET or
@@ -552,39 +555,73 @@ fn random_prepare(n: i64, rec: i64, line: i64) -> Option<(*mut FILE, usize, *mut
         raise(&error::_err_badmode[..], line);
         return None;
     }
+    if rec < 0 {
+        raise(&error::_err_domain[..], line);
+        return None;
+    }
     let t = files();
     let reclen = t.reclen[i];
     let rec = if rec > 0 {
         rec
     } else {
-        t.recnum[i].wrapping_add(1)
+        match t.recnum[i].checked_add(1) {
+            Some(next) => next,
+            None => {
+                raise(&error::_err_overflow[..], line);
+                return None;
+            }
+        }
+    };
+    let Some(off) = (rec - 1).checked_mul(reclen) else {
+        raise(&error::_err_overflow[..], line);
+        return None;
     };
     t.recnum[i] = rec;
     // Records are 1-based, so record n starts at (n-1) * reclen.
-    unsafe { sys::seek(f, (rec - 1).wrapping_mul(reclen), sys::SEEK_SET) };
+    if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+        raise(&error::_err_access[..], line);
+        return None;
+    }
     Some((f, reclen as usize, buf))
 }
 
 /// The byte range LOCK covers, as (start, length); a length of 0 is the
 /// whole file. A first record of 0, or a file with no records, is the whole
-/// file; otherwise records first..last, at least one.
-fn lock_range(first: i64, last: i64, reclen: i64) -> (i64, i64) {
-    if first <= 0 || reclen == 0 {
-        return (0, 0);
+/// file; otherwise records first..=last (at least one). None on negative
+/// record numbers or i64 overflow.
+fn lock_range(first: i64, last: i64, reclen: i64) -> Option<(i64, i64)> {
+    if first < 0 {
+        return None;
     }
-    let count = (last - first + 1).max(1);
-    ((first - 1) * reclen, count * reclen)
+    if first == 0 || reclen == 0 {
+        return Some((0, 0));
+    }
+    let count = if last <= first {
+        1
+    } else {
+        last.checked_sub(first)?.checked_add(1)?
+    };
+    let start = (first - 1).checked_mul(reclen)?;
+    let len = count.checked_mul(reclen)?;
+    Some((start, len))
 }
 
 /// LOCK or UNLOCK.
 fn lock(n: i64, first: i64, last: i64, line: i64, on: bool) {
+    if n <= 0 {
+        raise(&error::_err_badfile[..], line);
+        return;
+    }
     let f = stream(n);
     if f.is_null() {
         raise(&error::_err_badfile[..], line);
         return;
     }
     let reclen = slot(n).map_or(0, |i| files().reclen[i]);
-    let (start, len) = lock_range(first, last, reclen);
+    let Some((start, len)) = lock_range(first, last, reclen) else {
+        raise(&error::_err_domain[..], line);
+        return;
+    };
     if !unsafe { sys::lock(f, start, len, on) } {
         raise(&error::_err_permission[..], line);
     }
@@ -828,6 +865,9 @@ export! {
     /// reports the end only after a read has already failed, which would
     /// make EOF() lag by one line.
     fn _rt_file_eof(n: i64) -> i32 {
+        if n <= 0 {
+            return -1;
+        }
         match getc(n) {
             -1 => -1,
             c => {
@@ -854,18 +894,23 @@ export! {
         }
     }
 
-    /// LOF(n): the file's length in bytes; 0 when it is not open.
+    /// LOF(n): the file's length in bytes; 0 when it is not open or unseekable.
     fn _rt_file_lof(n: i64) -> f64 {
+        if n <= 0 {
+            return 0.0;
+        }
         let f = stream(n);
         if f.is_null() {
             return 0.0;
         }
         unsafe {
             let pos = sys::tell(f);
-            sys::seek(f, 0, sys::SEEK_END);
+            if pos < 0 || sys::seek(f, 0, sys::SEEK_END) < 0 {
+                return 0.0;
+            }
             let end = sys::tell(f);
-            sys::seek(f, pos, sys::SEEK_SET);
-            end as f64
+            let _ = sys::seek(f, pos, sys::SEEK_SET);
+            if end < 0 { 0.0 } else { end as f64 }
         }
     }
 
@@ -1421,10 +1466,13 @@ mod tests {
 
     #[test]
     fn lock_ranges() {
-        assert_eq!(lock_range(0, 0, 10), (0, 0));
-        assert_eq!(lock_range(3, 0, 0), (0, 0));
-        assert_eq!(lock_range(3, 5, 10), (20, 30));
-        assert_eq!(lock_range(3, 1, 10), (20, 10));
+        assert_eq!(lock_range(0, 0, 10), Some((0, 0)));
+        assert_eq!(lock_range(3, 0, 0), Some((0, 0)));
+        assert_eq!(lock_range(3, 5, 10), Some((20, 30)));
+        assert_eq!(lock_range(3, 1, 10), Some((20, 10)));
+        assert_eq!(lock_range(-1, 5, 10), None);
+        assert_eq!(lock_range(1, i64::MAX, 10), None);
+        assert_eq!(lock_range(i64::MAX, i64::MAX, 10), None);
     }
 
     #[test]

@@ -630,6 +630,9 @@ mod windows {
             event: 0,
         };
         let h = unsafe { _get_osfhandle(_fileno(f)) };
+        if h == -1 {
+            return false;
+        }
         let (lo, hi) = (len as u32, (len >> 32) as u32);
         let ok = if lock {
             // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY

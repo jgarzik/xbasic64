@@ -716,3 +716,68 @@ fn test_val_of_a_very_long_number() {
     .unwrap();
     assert_eq!(crate::common::lines(&out), vec!["1D+129", "5D-201"]);
 }
+
+/// MID$ assignment checks start >= 1 and len >= 0, and supports record field
+/// targets (`MID$(P.S, 2, 2) = "XY"`).
+#[test]
+fn test_mid_assign_range_checks_and_record_field_target() {
+    let out = compile_and_run(
+        "TYPE Box\n\
+             S AS STRING * 5\n\
+         END TYPE\n\
+         DIM B AS Box\n\
+         B.S = \"hello\"\n\
+         MID$(B.S, 2, 2) = \"XY\"\n\
+         PRINT B.S\n\
+         ON ERROR GOTO H\n\
+         A$ = \"abc\"\n\
+         MID$(A$, 0, 1) = \"z\"\n\
+         MID$(A$, 1, -5) = \"z\"\n\
+         PRINT A$; E1; E2\n\
+         END\n\
+         H:\n\
+         IF E1 = 0 THEN E1 = ERR ELSE E2 = ERR\n\
+         RESUME NEXT\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["hXYlo", "abc 5  5"]);
+}
+
+/// Unterminated strings on CRLF lines strip the trailing `\r`, and excessive
+/// `STRING * n` widths (> 32767) are cleanly rejected at parse time.
+#[test]
+fn test_crlf_unterminated_string_and_fixed_string_cap() {
+    let out = compile_and_run("PRINT \"hello\r\nPRINT \"ok\"\r\n").unwrap();
+    // `lines()` strips `\r`, so inspect raw bytes to verify no `\r` in string.
+    assert!(
+        !out.contains("hello\r\n") || cfg!(windows),
+        "unexpected CR in string: {out:?}"
+    );
+    let out2 = compile_and_run("A$ = \"hello\r\nPRINT LEN(A$)\r\n").unwrap();
+    assert_eq!(out2.trim(), "5");
+
+    let err = crate::common::compile_only("DIM S AS STRING * 100000\n").unwrap_err();
+    assert!(err.is_clean_rejection(), "{}", err.stderr);
+}
+
+/// Leaving a string SELECT CASE early (EXIT FOR / GOTO) must not leak the
+/// selector string across many iterations.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_select_case_string_early_exit_does_not_leak() {
+    let src = r#"
+BIG$ = STRING$(20000, "a")
+FOR I& = 1 TO 20000
+  FOR J = 1 TO 1
+    SELECT CASE BIG$ + "x"
+      CASE BIG$ + "x"
+        EXIT FOR
+    END SELECT
+  NEXT J
+NEXT I&
+PRINT "ok"
+"#;
+    let run = crate::common::run_with_address_space_limit(src, 262144);
+    run.assert_ran_to_completion("under a 256 MB address-space limit");
+    assert_eq!(run.stdout.trim(), "ok");
+}

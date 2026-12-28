@@ -176,6 +176,10 @@ pub enum Token {
     EndSelect,
     End,
     Stop,
+    /// `REM ...` comment running to end of line. Kept distinct from
+    /// `Newline` so `IF C THEN REM ...` parses as a single-line IF rather
+    /// than opening a block IF, while `IF C THEN ' ...` stays a block IF.
+    Rem,
     /// `DATA` together with its operand, captured as raw source text.
     /// See `Lexer::read_data_text` for why it is not tokenized.
     DataText(String),
@@ -310,7 +314,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     break;
                 }
-                '\n' => break,
+                '\r' | '\n' => break,
                 _ => s.push(self.advance().unwrap()),
             }
         }
@@ -698,10 +702,11 @@ impl<'a> Lexer<'a> {
             _ if c.is_ascii_alphabetic() => {
                 let ident = self.read_identifier(c);
 
-                // Handle REM as comment
+                // Handle REM as a line-ending comment token (distinct from
+                // Newline so `IF C THEN REM ...` is a single-line IF).
                 if ident == "REM" {
                     self.skip_comment();
-                    return Ok(Token::Newline);
+                    return Ok(Token::Rem);
                 }
 
                 // DATA's operand is raw text, not a sequence of tokens; see
@@ -1110,7 +1115,7 @@ mod tests {
         assert_eq!(tokens[0], Token::Ident("X".to_string()));
         assert_eq!(tokens[1], Token::Eq);
         assert_eq!(tokens[2], Token::Integer(1));
-        assert_eq!(tokens[3], Token::Newline); // REM becomes newline
+        assert_eq!(tokens[3], Token::Rem); // REM comment token
         assert_eq!(tokens[4], Token::Newline); // actual \n
         assert_eq!(tokens[5], Token::Ident("Y".to_string()));
     }

@@ -1154,3 +1154,36 @@ END
     .unwrap();
     assert_eq!(crate::common::lines(&out), vec!["52"]);
 }
+
+/// Negative GET/PUT record numbers raise Illegal function call, embedded NUL
+/// in a filename raises Bad file name, and closing a RANDOM file resets its
+/// record length when the slot is reused sequentially.
+#[test]
+fn test_file_edge_cases_negative_rec_nul_name_and_reclen_reset() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+OPEN "r.dat" FOR RANDOM AS #1 LEN = 8
+GET #1, -3
+PRINT "e1"; E
+E = 0
+CLOSE #1
+OPEN "bad" + CHR$(0) + "name.txt" FOR OUTPUT AS #2
+PRINT "e2"; E
+E = 0
+OPEN "s.txt" FOR OUTPUT AS #1
+PRINT #1, "hi"
+LOCK #1
+UNLOCK #1
+CLOSE #1
+PRINT "e3"; E
+END
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["e1 5", "e2 64", "e3 0"]);
+}

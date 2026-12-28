@@ -221,7 +221,7 @@ export! {
     /// or PRINT zone counts from where the cursor is; a row alone does not.
     fn _rt_locate(row: i64, col: i64) {
         console(locate_seq(row, col).bytes());
-        if col >= 0 {
+        if col >= 1 {
             set_console_column(col - 1);
         }
     }

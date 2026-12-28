@@ -904,7 +904,7 @@ fn describe_token(tok: &Token) -> String {
         Token::Integer(n) => format!("{}", n),
         Token::Float(f) => format!("{}", f),
         Token::String(s) => format!("string \"{}\"", s),
-        Token::Newline => "end of line".to_string(),
+        Token::Newline | Token::Rem => "end of line".to_string(),
         Token::Eof => "end of file".to_string(),
         Token::LineNumber(n) => format!("line number {}", n),
         other => token_spelling(other)
@@ -994,6 +994,42 @@ fn split_data_items(text: &str) -> Vec<DataItem> {
 
 /// Shorthand for the parser's result type.
 type PResult<T> = Result<T, ParseError>;
+
+/// Convert an expression representing a variable, array element, or record
+/// field path into an `LValue` (used by `MID$(target, ...)` and `GET`/`PUT`).
+fn expr_to_lvalue(expr: Expr) -> Option<LValue> {
+    let mut fields = Vec::new();
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Field { base, field } => {
+                fields.push(field);
+                cur = *base;
+            }
+            Expr::Variable(name) => {
+                fields.reverse();
+                return Some(LValue {
+                    name,
+                    indices: None,
+                    fields,
+                });
+            }
+            Expr::ArrayAccess { name, indices }
+            | Expr::FnCall {
+                name,
+                args: indices,
+            } => {
+                fields.reverse();
+                return Some(LValue {
+                    name,
+                    indices: Some(indices),
+                    fields,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
 
 /// Build a syntax error.
 fn err<T>(msg: impl Into<String>) -> PResult<T> {
@@ -1158,7 +1194,7 @@ impl Parser {
     fn next_ends_statement(&self) -> bool {
         matches!(
             self.peek_at(1),
-            Token::Newline | Token::Colon | Token::Eof | Token::Else
+            Token::Newline | Token::Rem | Token::Colon | Token::Eof | Token::Else
         )
     }
 
@@ -1347,7 +1383,7 @@ impl Parser {
     }
 
     fn skip_newlines(&mut self) {
-        while matches!(self.peek(), Token::Newline) {
+        while matches!(self.peek(), Token::Newline | Token::Rem) {
             self.advance();
         }
     }
@@ -1396,7 +1432,10 @@ impl Parser {
         self.pending_next.clear();
 
         let start = self.pos;
-        while !matches!(self.peek(), Token::Newline | Token::Colon | Token::Eof) {
+        while !matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Eof
+        ) {
             self.advance();
         }
         // If the error was already at a boundary, step over it: the caller's
@@ -1566,7 +1605,7 @@ impl Parser {
         // release build optimized it away and only a debug build overflowed on
         // a long run of colons -- the worst way to hold a bug, since CI runs
         // `cargo test --release`. A loop costs no stack in any profile.
-        while matches!(self.peek(), Token::Colon | Token::Newline) {
+        while matches!(self.peek(), Token::Colon | Token::Newline | Token::Rem) {
             self.advance();
         }
 
@@ -1843,7 +1882,7 @@ impl Parser {
 
         while !matches!(
             self.peek(),
-            Token::Newline | Token::Colon | Token::Eof | Token::Else
+            Token::Newline | Token::Rem | Token::Colon | Token::Eof | Token::Else
         ) {
             if matches!(self.peek(), Token::Semicolon) {
                 self.advance();
@@ -2228,7 +2267,7 @@ impl Parser {
             let mut args = Vec::new();
             while !matches!(
                 self.peek(),
-                Token::Newline | Token::Colon | Token::Eof | Token::Else
+                Token::Newline | Token::Rem | Token::Colon | Token::Eof | Token::Else
             ) {
                 args.push(self.parse_expression()?);
                 if matches!(self.peek(), Token::Comma) {
@@ -2248,26 +2287,9 @@ impl Parser {
         }
         let len = if args.len() == 3 { args.pop() } else { None };
         let start = args.pop().expect("checked above");
-        let target = match args.pop().expect("checked above") {
-            Expr::Variable(name) => LValue {
-                name,
-                indices: None,
-                fields: Vec::new(),
-            },
-            // A subscripted target arrives as FnCall now that the parser no
-            // longer guesses which one it is; sema turns the surviving calls
-            // into array accesses, but MID$ needs the LValue here.
-            Expr::ArrayAccess { name, indices }
-            | Expr::FnCall {
-                name,
-                args: indices,
-            } => LValue {
-                name,
-                indices: Some(indices),
-                fields: Vec::new(),
-            },
-            _ => return err("MID$ assignment requires a string variable"),
-        };
+        let target = expr_to_lvalue(args.pop().expect("checked above")).ok_or_else(|| {
+            ParseError::Error("MID$ assignment requires a string variable".into())
+        })?;
         Ok(StmtKind::MidAssign {
             target,
             start,
@@ -2304,6 +2326,18 @@ impl Parser {
         let mut ahead = 0;
         while matches!(self.peek_at(ahead), Token::Colon) {
             ahead += 1;
+        }
+        // `IF c THEN REM ...` is a classic single-line IF whose THEN body is
+        // just the REM comment (unlike `IF c THEN ' ...`, which opens a block).
+        if matches!(self.peek_at(ahead), Token::Rem) {
+            for _ in 0..=ahead {
+                self.advance();
+            }
+            return Ok(StmtKind::If {
+                condition,
+                then_branch: Vec::new(),
+                else_branch: None,
+            });
         }
         if matches!(self.peek_at(ahead), Token::Newline | Token::Eof) {
             for _ in 0..ahead {
@@ -2359,7 +2393,10 @@ impl Parser {
         let mut body = vec![self.parse_branch_statement()?];
         while matches!(self.peek(), Token::Colon) {
             self.advance();
-            if matches!(self.peek(), Token::Else | Token::Newline | Token::Eof) {
+            if matches!(
+                self.peek(),
+                Token::Else | Token::Newline | Token::Rem | Token::Eof
+            ) {
                 break;
             }
             body.push(self.parse_branch_statement()?);
@@ -2386,46 +2423,50 @@ impl Parser {
     }
 
     /// Parse the body of an IF block, returning (then_branch, else_branch).
-    /// Handles ELSEIF by constructing nested IF statements in else_branch.
-    ///
-    /// `if_line` is the line of the IF or ELSEIF that opened this body, used to
-    /// blame the right line when END IF never arrives.
+    /// Handles ELSEIF iteratively so long ELSEIF chains cannot overflow the
+    /// parser's call stack, folding them right-to-left into nested IF nodes.
     fn parse_if_body(&mut self, if_line: u32) -> PResult<(Vec<Stmt>, Option<Vec<Stmt>>)> {
-        let (body, end) = self.parse_block_body("IF", "END IF", if_line)?;
-        // Captured before the newline is skipped, so an ELSEIF's synthesized
-        // nested IF is attributed to the ELSEIF's own line: a terminator is
-        // followed by the newline that ends the line it was written on.
-        let elseif_line = self.cur_line();
+        let (first_body, mut end) = self.parse_block_body("IF", "END IF", if_line)?;
+        let mut chain: Vec<(u32, Expr, Vec<Stmt>)> = Vec::new();
+        let final_else = loop {
+            let elseif_line = self.cur_line();
+            match end {
+                BlockEnd::EndIf => break None,
+                BlockEnd::Else => {
+                    self.skip_newlines();
+                    let else_body = self.parse_block(BlockEnd::EndIf, "IF", if_line)?;
+                    break Some(else_body);
+                }
+                BlockEnd::ElseIf(condition) => {
+                    self.skip_newlines();
+                    let (body, next_end) = self.parse_block_body("IF", "END IF", if_line)?;
+                    chain.push((elseif_line, condition, body));
+                    end = next_end;
+                }
+                other => {
+                    return Err(ParseError::ErrorAt(
+                        if_line,
+                        format!(
+                            "IF needs END IF to close it, but {} came first",
+                            other.keyword()
+                        ),
+                    ));
+                }
+            }
+        };
 
-        match end {
-            BlockEnd::EndIf => Ok((body, None)),
-            BlockEnd::Else => {
-                self.skip_newlines();
-                let else_body = self.parse_block(BlockEnd::EndIf, "IF", if_line)?;
-                Ok((body, Some(else_body)))
-            }
-            BlockEnd::ElseIf(condition) => {
-                // The rest of the chain is an IF nested in this one's ELSE.
-                self.skip_newlines();
-                let (nested_then, nested_else) = self.parse_if_body(if_line)?;
-                let nested_if = Stmt {
-                    line: elseif_line,
-                    kind: StmtKind::If {
-                        condition,
-                        then_branch: nested_then,
-                        else_branch: nested_else,
-                    },
-                };
-                Ok((body, Some(vec![nested_if])))
-            }
-            other => Err(ParseError::ErrorAt(
-                if_line,
-                format!(
-                    "IF needs END IF to close it, but {} came first",
-                    other.keyword()
-                ),
-            )),
+        let mut else_branch = final_else;
+        for (line, condition, then_branch) in chain.into_iter().rev() {
+            else_branch = Some(vec![Stmt {
+                line,
+                kind: StmtKind::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                },
+            }]);
         }
+        Ok((first_body, else_branch))
     }
 
     fn parse_for(&mut self) -> PResult<StmtKind> {
@@ -2910,25 +2951,39 @@ impl Parser {
             "DOUBLE" => Ok(TypeRef::Double),
             "STRING" => {
                 // STRING * n declares a fixed-length string, whose width may
-                // be a CONST defined earlier.
+                // be a CONST defined earlier (capped at QuickBASIC's 32767).
                 if matches!(self.peek(), Token::Star) {
+                    const MAX_FIXED_STRING: i64 = 32767;
                     self.advance();
-                    match self.advance() {
-                        Token::Integer(n) if n > 0 => Ok(TypeRef::FixedString(n as usize)),
+                    let width = match self.advance() {
+                        Token::Integer(n) | Token::Long(n) if n > 0 => n,
                         Token::Ident(c) => match self.consts.get(&c.to_uppercase()) {
-                            Some(Some(n)) if *n > 0 => Ok(TypeRef::FixedString(*n as usize)),
-                            Some(_) => err(format!(
-                                "STRING * {c} needs a positive whole number, but CONST '{c}' is not written as one"
-                            )),
-                            None => err(format!(
-                                "STRING * {c} needs a length, and '{c}' is not a CONST defined before this line"
-                            )),
+                            Some(Some(n)) if *n > 0 => *n,
+                            Some(_) => {
+                                return err(format!(
+                                    "STRING * {c} needs a positive whole number, but CONST '{c}' is not written as one"
+                                ));
+                            }
+                            None => {
+                                return err(format!(
+                                    "STRING * {c} needs a length, and '{c}' is not a CONST defined before this line"
+                                ));
+                            }
                         },
-                        tok => err(format!(
-                            "Expected a positive length after STRING *, got {}",
-                            describe_token(&tok)
-                        )),
+                        tok => {
+                            return err(format!(
+                                "Expected a positive length after STRING *, got {}",
+                                describe_token(&tok)
+                            ));
+                        }
+                    };
+                    if width > MAX_FIXED_STRING {
+                        return err(format!(
+                            "STRING * {} exceeds the maximum fixed-length string size of {}",
+                            width, MAX_FIXED_STRING
+                        ));
                     }
+                    Ok(TypeRef::FixedString(width as usize))
                 } else {
                     // A plain STRING is variable-length. A TYPE field cannot
                     // be, and `parse_type_def` says so.
@@ -3208,7 +3263,10 @@ impl Parser {
         self.advance(); // consume RESUME
         // GW-BASIC spells "retry the failing statement" as either a bare
         // RESUME or RESUME 0, so the two are folded together here.
-        if matches!(self.peek(), Token::Newline | Token::Colon | Token::Eof) {
+        if matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+        ) {
             return Ok(StmtKind::Resume(ResumeTarget::Same));
         }
         if matches!(self.peek(), Token::Integer(0)) {
@@ -3275,7 +3333,12 @@ impl Parser {
     /// `a, b` where either side may be left out -- the shape LOCATE and COLOR
     /// share.
     fn parse_two_optional_args(&mut self) -> PResult<(Option<Expr>, Option<Expr>)> {
-        let ends = |t: &Token| matches!(t, Token::Newline | Token::Colon | Token::Eof);
+        let ends = |t: &Token| {
+            matches!(
+                t,
+                Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+            )
+        };
         let first = if matches!(self.peek(), Token::Comma) || ends(self.peek()) {
             None
         } else {
@@ -3360,7 +3423,10 @@ impl Parser {
     /// expression form covers it.
     fn parse_randomize(&mut self) -> PResult<StmtKind> {
         self.advance(); // consume RANDOMIZE
-        let seed = if matches!(self.peek(), Token::Newline | Token::Colon | Token::Eof) {
+        let seed = if matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+        ) {
             None
         } else {
             Some(self.parse_expression()?)
@@ -3573,7 +3639,10 @@ impl Parser {
             self.advance();
             // `GET #1,` with nothing after it means "the next record", the same
             // as leaving the comma off.
-            if matches!(self.peek(), Token::Newline | Token::Colon | Token::Eof) {
+            if matches!(
+                self.peek(),
+                Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+            ) {
                 None
             } else {
                 Some(self.parse_expression()?)
@@ -3638,7 +3707,7 @@ impl Parser {
         let mut file_nums = Vec::new();
         if !matches!(
             self.peek(),
-            Token::Newline | Token::Colon | Token::Eof | Token::Else
+            Token::Newline | Token::Rem | Token::Colon | Token::Eof | Token::Else
         ) {
             loop {
                 file_nums.push(self.parse_file_number_hash_optional()?);
