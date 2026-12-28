@@ -254,7 +254,6 @@ const UNSUPPORTED: &[(&str, &str)] = &[
     ("CONT", "CONT is an interpreter command"),
     ("TRON", "TRON is an interpreter command"),
     ("TROFF", "TROFF is an interpreter command"),
-    ("CLEAR", "CLEAR sets interpreter memory limits"),
 ];
 
 /// The reason a GW-BASIC name is unavailable, when it is one this compiler
@@ -643,10 +642,13 @@ pub(crate) fn for_each_expr<'a>(stmt: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
             lvalue(a, f);
             lvalue(b, f);
         }
-        StmtKind::Locate { row, col } => {
+        StmtKind::Locate { row, col, extra } => {
             row.iter().for_each(&mut *f);
             col.iter().for_each(&mut *f);
+            extra.iter().for_each(&mut *f);
         }
+        StmtKind::Cls(mode) => mode.iter().for_each(&mut *f),
+        StmtKind::Clear(args) => args.iter().for_each(&mut *f),
         StmtKind::Color { fg, bg } => {
             fg.iter().for_each(&mut *f);
             bg.iter().for_each(&mut *f);
@@ -755,7 +757,6 @@ pub(crate) fn for_each_expr<'a>(stmt: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
         | StmtKind::Static(_)
         | StmtKind::Declare { .. }
         | StmtKind::Restore(_)
-        | StmtKind::Cls
         | StmtKind::End
         | StmtKind::Stop => {}
     }
@@ -840,10 +841,13 @@ pub(crate) fn for_each_expr_mut(stmt: &mut Stmt, f: &mut impl FnMut(&mut Expr)) 
             lvalue(a, f);
             lvalue(b, f);
         }
-        StmtKind::Locate { row, col } => {
+        StmtKind::Locate { row, col, extra } => {
             row.iter_mut().for_each(&mut *f);
             col.iter_mut().for_each(&mut *f);
+            extra.iter_mut().for_each(&mut *f);
         }
+        StmtKind::Cls(mode) => mode.iter_mut().for_each(&mut *f),
+        StmtKind::Clear(args) => args.iter_mut().for_each(&mut *f),
         StmtKind::Color { fg, bg } => {
             fg.iter_mut().for_each(&mut *f);
             bg.iter_mut().for_each(&mut *f);
@@ -955,7 +959,6 @@ pub(crate) fn for_each_expr_mut(stmt: &mut Stmt, f: &mut impl FnMut(&mut Expr)) 
         | StmtKind::Static(_)
         | StmtKind::Declare { .. }
         | StmtKind::Restore(_)
-        | StmtKind::Cls
         | StmtKind::End
         | StmtKind::Stop => {}
     }

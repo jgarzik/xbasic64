@@ -552,9 +552,23 @@ impl Analyzer {
                     );
                 }
             }
-            StmtKind::Locate { row, col } => {
-                for e in row.iter().chain(col.iter()) {
+            StmtKind::Locate { row, col, extra } => {
+                for e in row.iter().chain(col.iter()).chain(extra.iter()) {
                     self.check_numeric_operand(e, scope, line, "LOCATE");
+                }
+            }
+            StmtKind::Cls(Some(mode)) => {
+                self.check_numeric_operand(mode, scope, line, "CLS");
+            }
+            StmtKind::Clear(args) => {
+                if let Scope::Proc(name) = scope {
+                    self.error(
+                        line,
+                        format!("CLEAR is only allowed at module level, not inside '{name}'"),
+                    );
+                }
+                for e in args {
+                    self.check_numeric_operand(e, scope, line, "CLEAR");
                 }
             }
             StmtKind::Color { fg, bg } => {

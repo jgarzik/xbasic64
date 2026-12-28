@@ -834,7 +834,7 @@ fn test_restore_with_target() {
 fn test_cls() {
     let prog = parse("CLS").unwrap();
     assert_eq!(prog.statements.len(), 1);
-    assert!(matches!(&prog.statements[0].kind, StmtKind::Cls));
+    assert!(matches!(&prog.statements[0].kind, StmtKind::Cls(None)));
 }
 
 // End Tests

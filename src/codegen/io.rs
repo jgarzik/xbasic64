@@ -341,10 +341,15 @@ impl FnGen<'_> {
                 self.call_rt(h, &[f, s, e, line]);
             }
 
-            StmtKind::Locate { row, col } => {
+            StmtKind::Locate { row, col, extra } => {
                 let r = self.optional_arg(row.as_ref(), 1, None);
                 let c = self.optional_arg(col.as_ref(), 1, None);
-                self.call_rt("_rt_locate", &[r, c]);
+                for e in extra {
+                    let _ = self.gen_i64(e);
+                }
+                if row.is_some() || col.is_some() {
+                    self.call_rt("_rt_locate", &[r, c]);
+                }
             }
 
             StmtKind::Color { fg, bg } => {
@@ -353,7 +358,11 @@ impl FnGen<'_> {
                 self.call_rt("_rt_color", &[f, b]);
             }
 
-            StmtKind::Cls => {
+            StmtKind::Cls(mode) => {
+                if let Some(e) = mode {
+                    let m = self.gen_i64(e);
+                    self.check_range(m, 0, Some(2), RtError::Domain);
+                }
                 self.call_rt("_rt_cls", &[]);
             }
             StmtKind::Beep => {

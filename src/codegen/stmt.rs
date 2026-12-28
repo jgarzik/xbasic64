@@ -11,8 +11,10 @@ impl FnGen<'_> {
     pub(super) fn gen_main(&mut self, program: &Program) {
         // The handler reads and writes main's variables in memory, so what
         // it mentions is kept there (`ssa::handler_names`); the rest of
-        // main's scalars are SSA values even in a trapping program.
-        self.ssa_enabled = true;
+        // main's scalars are SSA values even in a trapping program. Programs
+        // using CLEAR keep module scalars in memory so `_clear_module_state`
+        // can reset every variable regardless of statement order.
+        self.ssa_enabled = !self.cg.has_clear;
         self.branch_targets = ssa::branch_targets(&program.statements);
         self.reserve_array_descriptors();
         if self.cg.gosub_used {
@@ -49,6 +51,75 @@ impl FnGen<'_> {
         }
         let zero = self.iconst(types::I32, 0);
         self.b.ins().return_(&[zero]);
+        self.after_terminator();
+    }
+
+    /// Lower `_clear_module_state`: free every owned module string, record
+    /// string, and array allocation, and zero every module variable, record,
+    /// and array descriptor.
+    pub(super) fn gen_clear(&mut self) {
+        let zero = self.iconst(types::I64, 0);
+
+        // Plain module scalars and strings.
+        let mut vars: Vec<(String, VarInfo)> =
+            self.cg.vars.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, info) in vars {
+            if info.data_type == DataType::String {
+                self.free_slot_str(info.loc);
+            } else {
+                self.store(zero, info.loc);
+            }
+        }
+
+        // Typed module variables and TYPE records.
+        let mut recs: Vec<(String, Loc)> = self
+            .cg
+            .record_vars
+            .iter()
+            .map(|(k, l)| (k.clone(), *l))
+            .collect();
+        recs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, loc) in recs {
+            if let Some(ty) = self
+                .cg
+                .symbols
+                .typed_var(&crate::sema::Scope::Module, &name)
+                .cloned()
+            {
+                self.free_record_strings(loc, &ty);
+                let words = self.cg.symbols.type_words(&ty);
+                for w in 0..words {
+                    self.store(zero, loc.offset(8 * w));
+                }
+            }
+        }
+
+        // Module arrays: release element buffers (and strings inside them) and
+        // clear descriptors so they return to undimensioned state.
+        let mut arrs: Vec<(String, ArrayInfo)> = self
+            .cg
+            .arrays
+            .iter()
+            .map(|(k, a)| (k.clone(), *a))
+            .collect();
+        arrs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, info) in arrs {
+            self.free_array_storage(&name, info.loc, info.ndims);
+            let desc_words = (storage::descriptor_bytes(info.ndims) / 8) as i32;
+            for w in 0..desc_words {
+                self.store(zero, info.loc.offset(8 * w));
+            }
+        }
+
+        if self.cg.gosub_used {
+            let top = self.global_addr("_gosub_stack", GOSUB_STACK_SIZE as u32);
+            let top = self.b.ins().iadd_imm_s(top, GOSUB_STACK_SIZE);
+            let sp = self.global_addr("_gosub_sp", 8);
+            self.b.ins().store(MemFlagsData::trusted(), top, sp, 0);
+        }
+
+        self.b.ins().return_(&[]);
         self.after_terminator();
     }
 
@@ -233,7 +304,7 @@ impl FnGen<'_> {
             | StmtKind::Lock { .. }
             | StmtKind::Locate { .. }
             | StmtKind::Color { .. }
-            | StmtKind::Cls
+            | StmtKind::Cls(_)
             | StmtKind::Beep
             | StmtKind::Kill(_)
             | StmtKind::Name { .. }
@@ -581,6 +652,18 @@ impl FnGen<'_> {
                         self.store(z, info.loc.offset(8 * w));
                     }
                 }
+            }
+
+            StmtKind::Clear(args) => {
+                for e in args {
+                    let _ = self.gen_double(e);
+                }
+                self.call_rt("_rt_file_close_all", &[]);
+                let zero = self.iconst(types::I64, 0);
+                self.call_rt("_rt_restore", &[zero]);
+                let id = self.cg.funcs["_clear_module_state"];
+                let fref = self.func_ref(id);
+                self.b.ins().call(fref, &[]);
             }
 
             StmtKind::Randomize(seed) => {

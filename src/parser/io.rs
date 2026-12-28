@@ -197,14 +197,46 @@ impl Parser {
         })
     }
 
-    /// `LOCATE row, col`, `LOCATE row`, `LOCATE , col`.
+    /// `CLS [0|1|2]`
+    pub(super) fn parse_cls(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume CLS
+        let mode = if matches!(
+            self.peek(),
+            Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+        ) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        Ok(StmtKind::Cls(mode))
+    }
+
+    /// `LOCATE [row][, [col][, [cursor][, [start][, stop]]]]`.
     pub(super) fn parse_locate(&mut self) -> PResult<StmtKind> {
         self.advance(); // consume LOCATE
         let (row, col) = self.parse_two_optional_args()?;
-        if row.is_none() && col.is_none() {
+        let ends = |t: &Token| {
+            matches!(
+                t,
+                Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+            )
+        };
+        let mut extra = Vec::new();
+        let mut extra_slots = 0usize;
+        while matches!(self.peek(), Token::Comma) && extra_slots < 3 {
+            self.advance();
+            extra_slots += 1;
+            if !matches!(self.peek(), Token::Comma) && !ends(self.peek()) {
+                extra.push(self.parse_expression()?);
+            }
+        }
+        if matches!(self.peek(), Token::Comma) {
+            return err("LOCATE takes at most five arguments");
+        }
+        if row.is_none() && col.is_none() && extra_slots == 0 {
             return err("LOCATE needs a row, a column, or both");
         }
-        Ok(StmtKind::Locate { row, col })
+        Ok(StmtKind::Locate { row, col, extra })
     }
 
     /// `COLOR fg, bg`, `COLOR fg`, `COLOR , bg`.
@@ -238,7 +270,7 @@ impl Parser {
         };
         let second = if matches!(self.peek(), Token::Comma) {
             self.advance();
-            if ends(self.peek()) {
+            if matches!(self.peek(), Token::Comma) || ends(self.peek()) {
                 None
             } else {
                 Some(self.parse_expression()?)

@@ -9,6 +9,7 @@ mod arithmetic;
 mod arrays;
 mod codegen;
 mod control;
+mod corpus;
 mod data;
 mod docs;
 mod errors;

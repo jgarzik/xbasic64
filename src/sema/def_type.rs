@@ -401,7 +401,8 @@ fn rewrite_names(
             | StmtKind::Color { .. }
             | StmtKind::Randomize(_)
             | StmtKind::Restore(_)
-            | StmtKind::Cls
+            | StmtKind::Cls(_)
+            | StmtKind::Clear(_)
             | StmtKind::SelectCase { .. }
             | StmtKind::End
             | StmtKind::Stop

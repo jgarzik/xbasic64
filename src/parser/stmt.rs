@@ -33,15 +33,15 @@ impl Parser {
         Ok(StmtKind::Const { name, value })
     }
 
-    /// `EXIT FOR` / `EXIT DO` / `EXIT SUB` / `EXIT FUNCTION`
+    /// `EXIT FOR` / `EXIT DO` / `EXIT WHILE` / `EXIT SUB` / `EXIT FUNCTION`
     pub(super) fn parse_exit(&mut self) -> PResult<StmtKind> {
         self.advance(); // consume EXIT
         match self.advance() {
             Token::For => Ok(StmtKind::ExitLoop { is_for: true }),
-            Token::Do => Ok(StmtKind::ExitLoop { is_for: false }),
+            Token::Do | Token::While => Ok(StmtKind::ExitLoop { is_for: false }),
             Token::Sub | Token::Function => Ok(StmtKind::ExitProc),
             tok => err(format!(
-                "Expected FOR, DO, SUB or FUNCTION after EXIT, got {}",
+                "Expected FOR, DO, WHILE, SUB or FUNCTION after EXIT, got {}",
                 describe_token(&tok)
             )),
         }
@@ -213,8 +213,11 @@ impl Parser {
         let if_line = self.cur_line();
         self.advance(); // consume IF
         let condition = self.parse_expression()?;
-        // GW-BASIC's `IF c GOTO n` needs no THEN: the GOTO is the branch.
-        if matches!(self.peek(), Token::Goto) {
+        // GW-BASIC's `IF c GOTO n` / `IF c GO TO n` needs no THEN.
+        let is_goto = matches!(self.peek(), Token::Goto)
+            || (matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("GO"))
+                && matches!(self.peek_at(1), Token::To));
+        if is_goto {
             let then_branch = self.parse_single_line_branch()?;
             let else_branch = if matches!(self.peek(), Token::Else) {
                 self.advance();
@@ -660,7 +663,14 @@ impl Parser {
         // stays available to the UNSUPPORTED table everywhere else.
         if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("ERROR")) {
             self.advance(); // consume ERROR
-            if !matches!(self.advance(), Token::Goto) {
+            let is_goto = match self.advance() {
+                Token::Goto => true,
+                Token::Ident(n) if n.eq_ignore_ascii_case("GO") => {
+                    matches!(self.advance(), Token::To)
+                }
+                _ => false,
+            };
+            if !is_goto {
                 return err("ON ERROR must be followed by GOTO");
             }
             // GW-BASIC spells "stop trapping" as GOTO 0, and there is no line
@@ -693,6 +703,16 @@ impl Parser {
         let is_gosub = match self.advance() {
             Token::Goto => false,
             Token::Gosub => true,
+            Token::Ident(n) if n.eq_ignore_ascii_case("GO") => match self.advance() {
+                Token::To => false,
+                Token::Sub => true,
+                tok => {
+                    return err(format!(
+                        "Expected TO or SUB after GO, got {}",
+                        describe_token(&tok)
+                    ));
+                }
+            },
             tok => {
                 return err(format!(
                     "Expected GOTO or GOSUB after ON, got {}",
@@ -885,6 +905,35 @@ impl Parser {
             None
         };
         Ok(StmtKind::Restore(target))
+    }
+
+    /// `CLEAR [, [mem][, stack]]`
+    pub(super) fn parse_clear(&mut self) -> PResult<StmtKind> {
+        self.advance(); // consume CLEAR
+        let ends = |t: &Token| {
+            matches!(
+                t,
+                Token::Newline | Token::Rem | Token::Colon | Token::Else | Token::Eof
+            )
+        };
+        let mut args = Vec::new();
+        if !ends(self.peek()) {
+            // Up to 3 optional comma-separated numeric compatibility arguments.
+            for slot in 0..3 {
+                if !matches!(self.peek(), Token::Comma) && !ends(self.peek()) {
+                    args.push(self.parse_expression()?);
+                }
+                if matches!(self.peek(), Token::Comma) {
+                    if slot == 2 {
+                        return err("CLEAR takes at most three arguments");
+                    }
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(StmtKind::Clear(args))
     }
 
     /// `CALL Name(args)` or `CALL Name` -- the explicit form of a procedure

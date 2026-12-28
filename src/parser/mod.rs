@@ -669,10 +669,7 @@ impl Parser {
             Token::Randomize => self.parse_randomize(),
             Token::Resume => self.parse_resume(),
             Token::Restore => self.parse_restore(),
-            Token::Cls => {
-                self.advance();
-                Ok(StmtKind::Cls)
-            }
+            Token::Cls => self.parse_cls(),
             Token::Open => self.parse_open(),
             Token::Close => self.parse_close(),
             // `try_block_end` has already taken END followed by IF, SUB,
@@ -696,6 +693,19 @@ impl Parser {
                 // -- so programs may still use these names for their own
                 // variables and procedures.
                 match n.to_uppercase().as_str() {
+                    "GO" if matches!(self.peek_at(1), Token::To) => {
+                        self.advance();
+                        self.advance();
+                        Ok(StmtKind::Goto(self.parse_goto_target()?))
+                    }
+                    "GO" if matches!(self.peek_at(1), Token::Sub) => {
+                        self.advance();
+                        self.advance();
+                        Ok(StmtKind::Gosub(self.parse_goto_target()?))
+                    }
+                    "CLEAR" if !self.at_assignment() && !self.declared_procs.contains("CLEAR") => {
+                        self.parse_clear()
+                    }
                     "FIELD" if self.next_is_file_number(n) => self.parse_field(),
                     "GET" if self.next_is_file_number(n) => self.parse_get_put(false),
                     "PUT" if self.next_is_file_number(n) => self.parse_get_put(true),

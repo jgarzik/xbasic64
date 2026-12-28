@@ -166,6 +166,8 @@ enum FnKind {
     /// ON ERROR target when an error is trapped, returning to the fault site
     /// when it RESUMEs.
     Handler,
+    /// `_clear_module_state`: resets every module scalar, record, and array.
+    Clear,
 }
 
 /// A value produced by an expression.
@@ -280,6 +282,8 @@ pub struct CodeGen<M: ?Sized = dyn Module> {
     opts: Options,
     /// Whether the program contains `ON ERROR`, and so pays for trapping.
     traps: bool,
+    /// Whether the program contains `CLEAR`.
+    has_clear: bool,
     /// Whether GOSUB is used, so the GOSUB stack exists.
     gosub_used: bool,
     clif: Option<String>,
@@ -393,6 +397,7 @@ pub fn lower<M: Module + 'static>(
         symbols,
         opts,
         traps: false,
+        has_clear: false,
         gosub_used: false,
         clif: want_clif.then(String::new),
         funcs: HashMap::new(),
@@ -447,6 +452,10 @@ impl CodeGen {
             if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
                 self.compile_function(FnKind::Proc, Some(stmt), program)?;
             }
+        }
+        // Compiled last so every module variable, record, and array is known.
+        if self.has_clear {
+            self.compile_function(FnKind::Clear, None, program)?;
         }
 
         self.define_data()?;
@@ -577,6 +586,7 @@ impl CodeGen {
     fn preprocess(&mut self, stmt: &Stmt, in_main: bool) {
         match &stmt.kind {
             StmtKind::Data(values) => self.data_items.extend(values.clone()),
+            StmtKind::Clear(_) => self.has_clear = true,
             StmtKind::Gosub(_) | StmtKind::OnGosub { .. } => self.gosub_used = true,
             StmtKind::OnError(t) => {
                 self.traps = true;
@@ -662,6 +672,15 @@ impl CodeGen {
                 .declare_function("_err_handler_fn", Linkage::Local, &handler_sig)
                 .map_err(|e| e.to_string())?;
             self.funcs.insert("_err_handler_fn".to_string(), id);
+        }
+
+        if self.has_clear {
+            let clear_sig = Signature::new(self.call_conv);
+            let id = self
+                .module
+                .declare_function("_clear_module_state", Linkage::Local, &clear_sig)
+                .map_err(|e| e.to_string())?;
+            self.funcs.insert("_clear_module_state".to_string(), id);
         }
 
         for stmt in &program.statements {
@@ -852,6 +871,7 @@ impl CodeGen {
         let sym = match (kind, proc.map(|s| &s.kind)) {
             (FnKind::Main, _) => "main".to_string(),
             (FnKind::Handler, _) => "_err_handler_fn".to_string(),
+            (FnKind::Clear, _) => "_clear_module_state".to_string(),
             (FnKind::Proc, Some(StmtKind::Sub { name, .. } | StmtKind::Function { name, .. })) => {
                 format!("_proc_{}", mangle(&name.to_uppercase()))
             }
@@ -872,6 +892,7 @@ impl CodeGen {
             match (kind, proc) {
                 (FnKind::Main, _) => f.gen_main(program),
                 (FnKind::Handler, _) => f.gen_handler(program),
+                (FnKind::Clear, _) => f.gen_clear(),
                 (FnKind::Proc, Some(stmt)) => f.gen_procedure(stmt),
                 _ => unreachable!(),
             }

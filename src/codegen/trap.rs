@@ -226,7 +226,7 @@ impl FnGen<'_> {
                     self.b.ins().trap(TrapCode::unwrap_user(1));
                 }
                 FnKind::Handler => self.handler_return(3),
-                FnKind::Proc => unreachable!("a procedure unwinds through its epilogue"),
+                FnKind::Proc | FnKind::Clear => unreachable!("unwinds through its epilogue"),
             }
         }
     }

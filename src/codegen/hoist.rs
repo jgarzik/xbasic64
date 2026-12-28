@@ -60,6 +60,7 @@ impl FnGen<'_> {
                 StmtKind::Dim { .. }
                 | StmtKind::Redim { .. }
                 | StmtKind::Erase(_)
+                | StmtKind::Clear(_)
                 | StmtKind::OptionBase(_)
                 | StmtKind::Call { .. }
                 | StmtKind::Gosub(_)

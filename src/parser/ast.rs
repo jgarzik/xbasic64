@@ -205,14 +205,12 @@ pub enum StmtKind {
     OnError(Option<GotoTarget>),
     /// `RESUME`, `RESUME NEXT`, `RESUME n` -- return from a handler.
     Resume(ResumeTarget),
-    /// `LOCATE [row][, col]` -- move the cursor.
-    ///
-    /// Either part may be omitted, in which case that coordinate is left where
-    /// it is; GW-BASIC also takes cursor-shape arguments, which have no meaning
-    /// on a terminal and are refused.
+    /// `LOCATE [row][, [col][, [cursor][, [start][, stop]]]]` -- move cursor.
+    /// Cursor shape arguments (3rd..5th) are accepted for compatibility.
     Locate {
         row: Option<Expr>,
         col: Option<Expr>,
+        extra: Vec<Expr>,
     },
     /// `COLOR fg[, bg]` -- set the text colours.
     Color {
@@ -244,7 +242,12 @@ pub enum StmtKind {
     /// `SLEEP [secs]`: pause for `secs` seconds, or wait for input if omitted.
     Sleep(Option<Expr>),
     Restore(Option<GotoTarget>),
-    Cls,
+    /// `CLS [0|1|2]`: clear the screen (optional mode accepted for compatibility).
+    Cls(Option<Expr>),
+    /// `CLEAR [, [mem][, stack]]`: reset module variables/arrays, close open
+    /// files, and RESTORE DATA. Optional memory/stack args are evaluated and
+    /// ignored for GW-BASIC/Color BASIC compatibility.
+    Clear(Vec<Expr>),
     SelectCase {
         expr: Expr,
         /// `None` marks `CASE ELSE`; otherwise the alternatives, any of which
