@@ -264,3 +264,33 @@ PRINT USING "TOTAL: $$###.##"; TOTAL#
         ]
     );
 }
+
+/// Real-world vintage BASIC lexer forms uncovered by external corpora
+/// (`basic-computer-games` and `pcbasic`): DOS `0x1A` Ctrl-Z EOF marker,
+/// `PRINT#1`/`INPUT#1`/`CLOSE#1`/`AS#1` without a space before `#`, and
+/// packed keywords immediately after numeric literals (`1TOQ1`, `1ANDC1`,
+/// `0STEP-1`, `1ELSE`, as in `superstartrek.bas`).
+#[test]
+fn test_external_corpus_lexer_forms() {
+    let src = concat!(
+        "Q1 = 2: S = 0\r\n",
+        "FOR I = Q1 - 1TOQ1 + 1\r\n",
+        "  IF I >= 1ANDI < 4 THEN S = S + I\r\n",
+        "NEXT I\r\n",
+        "D = 0\r\n",
+        "FOR J = 3 TO 1STEP-1\r\n",
+        "  IF J = 1THEN D = D + 0ELSE D = D + J\r\n",
+        "NEXT J\r\n",
+        "OPEN \"t.txt\" FOR OUTPUT AS#1\r\n",
+        "PRINT#1, S; D\r\n",
+        "CLOSE#1\r\n",
+        "OPEN \"t.txt\" FOR INPUT AS#1\r\n",
+        "INPUT#1, A, B\r\n",
+        "CLOSE#1\r\n",
+        "KILL \"t.txt\"\r\n",
+        "PRINT A; B\r\n",
+        "\x1aignored trailing dos padding\r\n",
+    );
+    let (out, _tmp) = compile_and_run_with_files(src, |_| Ok(())).unwrap();
+    assert_eq!(lines(&out), vec!["6  5"]);
+}

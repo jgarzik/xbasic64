@@ -135,15 +135,16 @@ pub(super) fn module_in_memory(program: &Program, symbols: &Symbols) -> HashSet<
     for sets in symbols.proc_shared.values() {
         keep.extend(sets.vars.iter().cloned());
     }
-    // A DEF FN sees every module-level name, so whatever its body mentions.
-    for stmt in &program.statements {
+    // A DEF FN sees every module-level name, so whatever its body mentions,
+    // including DEF FN statements nested inside loops or conditionals.
+    walk_stmts(&program.statements, &mut |stmt: &Stmt| {
         if let StmtKind::Function {
             body, def_fn: true, ..
         } = &stmt.kind
         {
             keep.extend(names_in(body));
         }
-    }
+    });
     keep
 }
 

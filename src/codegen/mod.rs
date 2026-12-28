@@ -448,10 +448,16 @@ impl CodeGen {
         if self.traps {
             self.compile_function(FnKind::Handler, None, program)?;
         }
-        for stmt in &program.statements {
+        // Compile every SUB, FUNCTION, and DEF FN (including DEF FN nested
+        // inside compound statements like FOR or IF, as in classic BASIC).
+        let mut procs: Vec<&Stmt> = Vec::new();
+        crate::sema::walk_stmts(&program.statements, &mut |stmt: &Stmt| {
             if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
-                self.compile_function(FnKind::Proc, Some(stmt), program)?;
+                procs.push(stmt);
             }
+        });
+        for stmt in procs {
+            self.compile_function(FnKind::Proc, Some(stmt), program)?;
         }
         // Compiled last so every module variable, record, and array is known.
         if self.has_clear {
@@ -683,7 +689,13 @@ impl CodeGen {
             self.funcs.insert("_clear_module_state".to_string(), id);
         }
 
-        for stmt in &program.statements {
+        let mut procs: Vec<&Stmt> = Vec::new();
+        crate::sema::walk_stmts(&program.statements, &mut |stmt: &Stmt| {
+            if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
+                procs.push(stmt);
+            }
+        });
+        for stmt in procs {
             let (name, params, is_function) = match &stmt.kind {
                 StmtKind::Sub { name, params, .. } => (name, params, false),
                 StmtKind::Function { name, params, .. } => (name, params, true),
