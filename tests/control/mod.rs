@@ -1433,3 +1433,88 @@ fn test_return_to_a_line_from_a_handler() {
     .unwrap();
     assert_eq!(out.trim(), "landed");
 }
+
+/// Single-line `IF ... THEN <stmt> ELSE ...` must stop parsing optional-arg
+/// statements (`RANDOMIZE`, `LOCATE`, `COLOR`, `GET`, `PUT`, `RESUME`) at
+/// `ELSE`, and `IF C THEN REM ...` must parse as a single-line IF (not an
+/// unclosed block IF), while `IF C THEN ' ...` stays a block IF.
+#[test]
+fn test_single_line_if_with_else_and_rem() {
+    let out = compile_and_run(
+        "X = 0\n\
+         IF X = 1 THEN RANDOMIZE ELSE PRINT \"rand-else\"\n\
+         IF X = 1 THEN LOCATE 1, ELSE PRINT \"loc-else\"\n\
+         IF X = 1 THEN COLOR 7, ELSE PRINT \"col-else\"\n\
+         IF X = 1 THEN REM comment only\n\
+         IF X = 0 THEN ' block comment\n\
+             PRINT \"block-ok\"\n\
+         END IF\n\
+         ON ERROR GOTO H\n\
+         Y = 1 / 0\n\
+         PRINT \"after\"\n\
+         END\n\
+         H:\n\
+         IF 0 THEN RESUME ELSE RESUME NEXT\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec!["rand-else", "loc-else", "col-else", "block-ok", "after"]
+    );
+}
+
+/// A long chain of ELSEIF branches must parse without overflowing the stack.
+#[test]
+fn test_long_elseif_chain_parses_and_runs() {
+    let mut src = String::from("X = 200\nIF X = 0 THEN\n  PRINT 0\n");
+    for i in 1..=200 {
+        src.push_str(&format!("ELSEIF X = {i} THEN\n  PRINT {i}\n"));
+    }
+    src.push_str("ELSE\n  PRINT -1\nEND IF\n");
+    let out = compile_and_run(&src).unwrap();
+    assert_eq!(out.trim(), "200");
+}
+
+/// Floating-point FOR step overflow is caught when runtime checks are enabled.
+#[test]
+fn test_for_float_step_overflow() {
+    let out = compile_and_run(
+        "ON ERROR GOTO H\n\
+         DIM X AS SINGLE\n\
+         FOR X = 3E38! TO 3.4E38! STEP 1E38!\n\
+         NEXT X\n\
+         PRINT \"no\"\n\
+         END\n\
+         H:\n\
+         PRINT \"ERR\"; ERR\n\
+         END\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "ERR 6");
+}
+
+/// Review finding #5: `EXIT WHILE` inside a nested `DO ... LOOP` must leave
+/// the enclosing `WHILE ... WEND` (not just the `DO`), and `EXIT WHILE` inside
+/// a bare `DO` with no enclosing `WHILE` must be rejected cleanly.
+#[test]
+fn test_exit_while_nested_in_do_and_outside_while() {
+    let out = compile_and_run(
+        r#"
+N = 0
+WHILE N < 5
+    DO
+        N = N + 1
+        EXIT WHILE
+    LOOP
+    PRINT "should not run"
+WEND
+PRINT "done"; N
+"#,
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["done 1"]);
+
+    let err = crate::common::compile_only("DO\n  EXIT WHILE\nLOOP\n").unwrap_err();
+    assert!(err.is_clean_rejection(), "{}", err.stderr);
+    assert!(err.contains("EXIT WHILE"), "{}", err.stderr);
+}

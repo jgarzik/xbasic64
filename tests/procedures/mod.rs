@@ -914,3 +914,24 @@ PRINT "["; A(1); "]"
         ]
     );
 }
+
+/// `DEF FN` nested inside a `FOR` or `IF` body (as in 1978 `salvo.bas`) must
+/// be declared, compiled, and see module variables in memory without panicking.
+#[test]
+fn test_def_fn_inside_compound_statement() {
+    let out = compile_and_run(
+        r#"
+SCALE = 10
+FOR K = 1 TO 3
+    DEF FNA(X) = X * SCALE + 1
+    IF K = 2 THEN
+        DEF FNB(Y) = FNA(Y) + 5
+    END IF
+    PRINT FNA(K);
+NEXT K
+PRINT FNB(4)
+"#,
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["11  21  31  46"]);
+}

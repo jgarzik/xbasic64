@@ -23,58 +23,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::sema::{for_each_expr_mut, walk_stmts};
+use crate::sema::{for_each_expr, walk_stmts};
 use std::collections::{HashMap, HashSet};
-
-/// A copy of `stmt` without its nested bodies, which `walk_stmts` visits on
-/// their own: copying them at every level would be quadratic in nesting.
-pub(super) fn shallow(stmt: &Stmt) -> Stmt {
-    let kind = match &stmt.kind {
-        StmtKind::If { condition, .. } => StmtKind::If {
-            condition: condition.clone(),
-            then_branch: Vec::new(),
-            else_branch: None,
-        },
-        StmtKind::For {
-            var,
-            start,
-            end,
-            step,
-            ..
-        } => StmtKind::For {
-            var: var.clone(),
-            start: start.clone(),
-            end: end.clone(),
-            step: step.clone(),
-            body: Vec::new(),
-        },
-        StmtKind::While { condition, .. } => StmtKind::While {
-            condition: condition.clone(),
-            body: Vec::new(),
-        },
-        StmtKind::DoLoop {
-            condition,
-            cond_at_start,
-            is_until,
-            ..
-        } => StmtKind::DoLoop {
-            condition: condition.clone(),
-            cond_at_start: *cond_at_start,
-            is_until: *is_until,
-            body: Vec::new(),
-        },
-        StmtKind::SelectCase { expr, cases } => StmtKind::SelectCase {
-            expr: expr.clone(),
-            cases: cases.iter().map(|(c, _)| (c.clone(), Vec::new())).collect(),
-        },
-        StmtKind::Sub { .. } | StmtKind::Function { .. } => StmtKind::End,
-        k => k.clone(),
-    };
-    Stmt {
-        line: stmt.line,
-        kind,
-    }
-}
 
 /// Upper-case names in `body` that are passed directly as arguments to a
 /// user procedure, and so may be shared with a by-reference parameter. One
@@ -89,7 +39,7 @@ pub(super) fn passed_to_procedures(body: &[Stmt], symbols: &Symbols) -> HashSet<
             }
         }
     };
-    let mut exprs: Vec<Expr> = Vec::new();
+    let mut exprs: Vec<&Expr> = Vec::new();
     walk_stmts(body, &mut |stmt: &Stmt| {
         if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
             return;
@@ -97,8 +47,7 @@ pub(super) fn passed_to_procedures(body: &[Stmt], symbols: &Symbols) -> HashSet<
         if let StmtKind::Call { args, .. } = &stmt.kind {
             visit_args(args, &mut taken);
         }
-        let mut copy = shallow(stmt);
-        for_each_expr_mut(&mut copy, &mut |e: &mut Expr| exprs.push(e.clone()));
+        for_each_expr(stmt, &mut |e| exprs.push(e));
     });
     while let Some(e) = exprs.pop() {
         match e {
@@ -108,16 +57,16 @@ pub(super) fn passed_to_procedures(body: &[Stmt], symbols: &Symbols) -> HashSet<
                 indices: args,
             } => {
                 if procs.contains_key(&name.to_uppercase()) {
-                    visit_args(&args, &mut taken);
+                    visit_args(args, &mut taken);
                 }
-                exprs.extend(args);
+                exprs.extend(args.iter());
             }
-            Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(*operand),
+            Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(operand),
             Expr::Binary { left, right, .. } => {
-                exprs.push(*left);
-                exprs.push(*right);
+                exprs.push(left);
+                exprs.push(right);
             }
-            Expr::Field { base, .. } => exprs.push(*base),
+            Expr::Field { base, .. } => exprs.push(base),
             Expr::Literal(_) | Expr::Variable(_) => {}
         }
     }
@@ -127,10 +76,9 @@ pub(super) fn passed_to_procedures(body: &[Stmt], symbols: &Symbols) -> HashSet<
 /// Upper-case names any expression or target in `body` mentions.
 fn names_in(body: &[Stmt]) -> HashSet<String> {
     let mut names = HashSet::new();
-    let mut exprs: Vec<Expr> = Vec::new();
+    let mut exprs: Vec<&Expr> = Vec::new();
     walk_stmts(body, &mut |stmt: &Stmt| {
-        let mut copy = shallow(stmt);
-        for_each_expr_mut(&mut copy, &mut |e: &mut Expr| exprs.push(e.clone()));
+        for_each_expr(stmt, &mut |e| exprs.push(e));
         match &stmt.kind {
             StmtKind::Let { name, .. } | StmtKind::For { var: name, .. } => {
                 names.insert(name.to_uppercase());
@@ -140,6 +88,11 @@ fn names_in(body: &[Stmt]) -> HashSet<String> {
             }
             StmtKind::LineInput { var, .. } => {
                 names.insert(var.name.to_uppercase());
+            }
+            StmtKind::GetPut {
+                target: Some(t), ..
+            } => {
+                names.insert(t.name.to_uppercase());
             }
             StmtKind::Swap(a, b) => {
                 names.insert(a.name.to_uppercase());
@@ -154,14 +107,14 @@ fn names_in(body: &[Stmt]) -> HashSet<String> {
                 names.insert(n.to_uppercase());
             }
             Expr::FnCall { args, .. } | Expr::ArrayAccess { indices: args, .. } => {
-                exprs.extend(args)
+                exprs.extend(args.iter())
             }
-            Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(*operand),
+            Expr::Unary { operand, .. } | Expr::Paren(operand) => exprs.push(operand),
             Expr::Binary { left, right, .. } => {
-                exprs.push(*left);
-                exprs.push(*right);
+                exprs.push(left);
+                exprs.push(right);
             }
-            Expr::Field { base, .. } => exprs.push(*base),
+            Expr::Field { base, .. } => exprs.push(base),
             Expr::Literal(_) => {}
         }
     }
@@ -182,15 +135,16 @@ pub(super) fn module_in_memory(program: &Program, symbols: &Symbols) -> HashSet<
     for sets in symbols.proc_shared.values() {
         keep.extend(sets.vars.iter().cloned());
     }
-    // A DEF FN sees every module-level name, so whatever its body mentions.
-    for stmt in &program.statements {
+    // A DEF FN sees every module-level name, so whatever its body mentions,
+    // including DEF FN statements nested inside loops or conditionals.
+    walk_stmts(&program.statements, &mut |stmt: &Stmt| {
         if let StmtKind::Function {
             body, def_fn: true, ..
         } = &stmt.kind
         {
             keep.extend(names_in(body));
         }
-    }
+    });
     keep
 }
 

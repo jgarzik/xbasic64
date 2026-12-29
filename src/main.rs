@@ -23,7 +23,7 @@ use std::process::Command;
 
 /// BASIC native-code compiler
 #[derive(Parser)]
-#[command(name = "xbasic64")]
+#[command(name = "xbasic64", version)]
 #[command(about = "Compiles 1980s-era BASIC programs to native executables")]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Args {
@@ -60,6 +60,10 @@ enum Mode {
         /// Disable runtime safety checks (array bounds, division by zero, overflow)
         #[arg(long = "unsafe")]
         no_checks: bool,
+
+        /// Arguments passed to the BASIC program (available via COMMAND$)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -101,15 +105,43 @@ fn looks_like_coreutils_link(stderr: &str) -> bool {
     stderr.contains("extra operand") || stderr.contains("Try 'link --help'")
 }
 
+/// RAII guard that removes a temporary build file (`.o`, `.rt.o`) when
+/// dropped, so link errors never leave build artifacts behind.
+struct TempFile(String);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Extract a UTF-8 file stem from `path`, returning an error message rather
+/// than panicking on root paths (e.g. `/`, `.`, `..`) or non-UTF-8 names.
+fn path_stem(path: &Path) -> Result<&str, String> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid file path '{}': missing file name", path.display()))
+}
+
 fn main() {
+    if let Err(code) = run_driver() {
+        std::process::exit(code);
+    }
+}
+
+fn run_driver() -> Result<(), i32> {
     let mut args = Args::parse();
-    let run = match args.mode.take() {
-        Some(Mode::Run { input, no_checks }) => {
+    let (run, prog_args) = match args.mode.take() {
+        Some(Mode::Run {
+            input,
+            no_checks,
+            args: run_args,
+        }) => {
             args.input = Some(input);
             args.no_checks = no_checks;
-            true
+            (true, run_args)
         }
-        None => false,
+        None => (false, Vec::new()),
     };
     let input_file = &args.input.clone().expect("clap requires an input file");
 
@@ -118,7 +150,7 @@ fn main() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error reading {}: {}", input_file, e);
-            std::process::exit(1);
+            return Err(1);
         }
     };
 
@@ -128,7 +160,7 @@ fn main() {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{}: error: {}", locate(input_file, lexer.current_line()), e);
-            std::process::exit(1);
+            return Err(1);
         }
     };
     let line_map = lexer.line_map().to_vec();
@@ -170,21 +202,27 @@ fn main() {
     };
     if run {
         // Runs the program, which ends the process; back only on failure.
-        let e = jit::run(&program, &symbols, opts);
+        let e = jit::run(&program, &symbols, opts, input_file, &prog_args);
         eprintln!("{}: error: {}", input_file, e);
-        std::process::exit(1);
+        return Err(1);
     }
     let output = match codegen::generate(&program, symbols, opts, args.asm_only) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{}: error: {}", input_file, e);
-            std::process::exit(1);
+            return Err(1);
         }
     };
 
     // Determine output file names - put temp files next to output
     let input_path = Path::new(&input_file);
-    let stem = input_path.file_stem().unwrap().to_str().unwrap();
+    let stem = match path_stem(input_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xbasic64: error: {}", e);
+            return Err(1);
+        }
+    };
     let input_dir = input_path.parent().unwrap_or(Path::new("."));
 
     let exe_file = args.output.unwrap_or_else(|| {
@@ -201,7 +239,13 @@ fn main() {
     // Put temp files next to the executable
     let exe_path = Path::new(&exe_file);
     let exe_dir = exe_path.parent().unwrap_or(Path::new("."));
-    let exe_stem = exe_path.file_stem().unwrap().to_str().unwrap();
+    let exe_stem = match path_stem(exe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xbasic64: error: {}", e);
+            return Err(1);
+        }
+    };
     let obj_file = exe_dir
         .join(format!("{}.o", exe_stem))
         .to_string_lossy()
@@ -218,21 +262,23 @@ fn main() {
             .to_string();
         if let Err(e) = fs::write(&clif_file, output.clif.as_bytes()) {
             eprintln!("Error writing {}: {}", clif_file, e);
-            std::process::exit(1);
+            return Err(1);
         }
         println!("Cranelift IR written to {}", clif_file);
-        return;
+        return Ok(());
     }
 
     if let Err(e) = fs::write(&obj_file, &output.object) {
         eprintln!("Error writing the object file: {}", e);
-        std::process::exit(1);
+        return Err(1);
     }
+    let _obj_guard = TempFile(obj_file.clone());
     // The runtime, built when the compiler was built.
     if let Err(e) = fs::write(&rt_file, runtime::OBJECT) {
         eprintln!("Error writing the runtime object: {}", e);
-        std::process::exit(1);
+        return Err(1);
     }
+    let _rt_guard = TempFile(rt_file.clone());
 
     // Link - Windows uses link.exe with UCRT, others use cc
     // msvcrt.lib provides CRT startup (mainCRTStartup) and imports CRT DLL
@@ -307,24 +353,42 @@ fn main() {
             }
 
             eprintln!("Linker failed with status: {}", out.status);
-            std::process::exit(1);
+            return Err(1);
         }
         Err(e) => {
             eprintln!("Failed to run linker: {}", e);
-            std::process::exit(1);
+            return Err(1);
         }
     }
 
-    // Clean up temporary files
-    let _ = fs::remove_file(&obj_file);
-    let _ = fs::remove_file(&rt_file);
-
+    // Drop guards clean up obj_file and rt_file on every exit path.
     println!("Compiled {} -> {}", input_file, exe_file);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_path_stem_rejects_root_and_dot_paths() {
+        assert!(path_stem(Path::new("/")).is_err());
+        assert!(path_stem(Path::new(".")).is_err());
+        assert!(path_stem(Path::new("..")).is_err());
+        assert_eq!(path_stem(Path::new("dir/prog.bas")).unwrap(), "prog");
+    }
+
+    #[test]
+    fn test_temp_file_removes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tmp.o");
+        fs::write(&path, b"x").unwrap();
+        {
+            let _guard = TempFile(path.to_string_lossy().to_string());
+            assert!(path.exists());
+        }
+        assert!(!path.exists());
+    }
 
     /// The real message coreutils prints when handed MSVC's flags, captured
     /// from a Windows CI run.

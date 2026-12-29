@@ -52,7 +52,7 @@ impl FnGen<'_> {
                 let r = self.call(f, &[x])[0];
                 // EXP is the one that can exceed DOUBLE's range.
                 if upper == "EXP" {
-                    self.check_float(r, DataType::Double);
+                    self.check_float(r);
                 }
                 double(r)
             }
@@ -171,7 +171,7 @@ impl FnGen<'_> {
                 let x = self.gen_double(&args[0]);
                 let zero = self.f64const(0.0);
                 let gt = self.b.ins().fcmp(FloatCC::GreaterThan, x, zero);
-                let lt = self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, x, zero);
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, x, zero);
                 let gt = self.b.ins().uextend(types::I32, gt);
                 let lt = self.b.ins().uextend(types::I32, lt);
                 let s = self.b.ins().isub(gt, lt);
@@ -189,9 +189,18 @@ impl FnGen<'_> {
                 double(r)
             }
             "LEN" => {
-                let (_, l) = self.str_arg(&args[0]);
-                let r = self.b.ins().ireduce(types::I32, l);
-                Val::Num(DataType::Long, r)
+                if let Some(rec_ty) = self.record_type_of(&args[0]) {
+                    let n = self.cg.symbols.packed_size(&rec_ty) as i64;
+                    Val::Num(DataType::Long, self.iconst(types::I32, n))
+                } else if self.expr_type(&args[0]) == DataType::String {
+                    let (_, l) = self.str_arg(&args[0]);
+                    let r = self.b.ins().ireduce(types::I32, l);
+                    Val::Num(DataType::Long, r)
+                } else {
+                    let ty = storage::type_ref_of(self.expr_type(&args[0]));
+                    let n = self.cg.symbols.packed_size(&ty) as i64;
+                    Val::Num(DataType::Long, self.iconst(types::I32, n))
+                }
             }
             "LEFT$" | "RIGHT$" => {
                 let (p, l) = self.str_arg(&args[0]);
@@ -342,6 +351,24 @@ impl FnGen<'_> {
                 let console = self.iconst(types::I64, CONSOLE);
                 self.gen_print_position(&upper, &args[0], console);
                 double(self.f64const(0.0))
+            }
+            "COMMAND$" => {
+                let r = self.call_rt("_rt_command", &[]);
+                Val::Str(r[0], r[1])
+            }
+            "ENVIRON$" => {
+                let (p, l) = self.str_arg(&args[0]);
+                let r = self.call_rt("_rt_environ_get", &[p, l]);
+                Val::Str(r[0], r[1])
+            }
+            "FREEFILE" => {
+                let r = self.call_rt("_rt_freefile", &[])[0];
+                Val::Num(DataType::Long, r)
+            }
+            "SEEK" => {
+                let f = self.file_num(&args[0]);
+                let r = self.call_rt("_rt_file_seek_get", &[f])[0];
+                double(r)
             }
             _ => {
                 let v = self.array_load(&upper, args);

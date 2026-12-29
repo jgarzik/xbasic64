@@ -1424,7 +1424,12 @@ fn test_a_def_type_does_not_defeat_the_refusals() {
 /// has not written from one the program simply misspelled.
 #[test]
 fn test_documented_unimplemented_names_are_all_in_the_table() {
-    for source in ["NAME \"a\"\n", "KILL \"a\"\n", "FILES\n", "SHELL \"ls\"\n"] {
+    for source in [
+        "FILES\n",
+        "LPRINT \"a\"\n",
+        "X$ = INKEY$\n",
+        "X$ = INPUT$(1)\n",
+    ] {
         let err = compile_only(source).expect_err("must be refused");
         assert!(
             err.contains("not implemented yet"),
@@ -1452,12 +1457,12 @@ fn test_documented_unimplemented_names_are_all_in_the_table() {
 fn test_unsupported_statements_are_refused_with_their_reason() {
     let cases = [
         ("X = EXTERR(0): PRINT X\n", "MS-DOS"),
-        ("ENVIRON \"A=B\"\n", "not implemented yet"),
+        ("X$ = MKSMBF$(1.0)\n", "Microsoft Binary Format"),
+        ("X = FILEATTR(1, 1)\n", "not implemented yet"),
         ("LCOPY\n", "printer"),
         ("LLIST\n", "interpreter command"),
         ("DELETE 10\n", "interpreter command"),
         ("DELETE 10-20\n", "interpreter command"),
-        ("NAME \"a\" AS \"b\"\n", "NAME is not implemented yet"),
         ("CIRCLE (5,5), 3\n", "graphics is not supported"),
         ("VIEW (0,0)-(10,10)\n", "console windowing"),
         ("WINDOW (0,0)-(1,1)\n", "graphics is not supported"),
@@ -1610,7 +1615,7 @@ fn test_diagnostics_quote_source_spelling() {
         ("X = )\n", "unexpected ) in an expression"),
         (
             "OPEN \"f\" FOR BOGUS AS #1\n",
-            "expected INPUT, OUTPUT, APPEND or RANDOM, got identifier 'BOGUS'",
+            "expected INPUT, OUTPUT, APPEND, RANDOM or BINARY, got identifier 'BOGUS'",
         ),
     ];
     for (source, expected) in cases {
@@ -3226,4 +3231,160 @@ fn test_resume_to_a_label_inside_a_loop() {
     )
     .unwrap();
     assert_eq!(out.trim(), "15  1  6");
+}
+
+/// A trapped error during procedure prologue parameter coercion (e.g., BYVAL
+/// INTEGER overflow) unwinds to the procedure epilogue without corrupting
+/// `_gosub_sp` from an uninitialized stack slot.
+#[test]
+fn test_prologue_overflow_preserves_gosub_stack() {
+    let out = compile_and_run(
+        "ON ERROR GOTO H\n\
+         GOSUB DoWork\n\
+         PRINT \"back\"; E\n\
+         END\n\
+         DoWork:\n\
+         CALL TakesInt(100000)\n\
+         RETURN\n\
+         H:\n\
+         E = ERR\n\
+         RESUME NEXT\n\
+         SUB TakesInt(BYVAL X AS INTEGER)\n\
+         PRINT X\n\
+         END SUB\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "back 6");
+}
+
+/// An array whose element is passed by reference must be locked as soon as its
+/// address is computed, before later arguments are evaluated (so a FUNCTION in
+/// a later argument cannot ERASE/REDIM it out from under the pointer), and
+/// unlocked if a later argument raises a trapped error.
+#[test]
+fn test_byref_array_arg_locked_during_later_arg_eval() {
+    let out = compile_and_run(
+        "ON ERROR GOTO H\n\
+         DIM SHARED A(5)\n\
+         A(2) = 99\n\
+         CALL Pair(A(2), Killer())\n\
+         PRINT \"after1\"; A(2); E\n\
+         CALL Pair(A(2), Boom())\n\
+         ERASE A\n\
+         PRINT \"erased\"\n\
+         END\n\
+         H:\n\
+         E = ERR\n\
+         RESUME NEXT\n\
+         FUNCTION Killer()\n\
+         ERASE A\n\
+         Killer = 1\n\
+         END FUNCTION\n\
+         FUNCTION Boom()\n\
+         Boom = 1 / 0\n\
+         END FUNCTION\n\
+         SUB Pair(X, Y)\n\
+         X = X + Y\n\
+         END SUB\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["after1 100  10", "erased"]);
+}
+
+/// A string FUNCTION whose return variable was bound by FIELD must not cause
+/// the caller to free() an interior pointer into the random-file record buffer.
+#[test]
+fn test_function_returning_field_bound_string() {
+    let out = compile_and_run(
+        "OPEN \"f_ret.dat\" FOR RANDOM AS #1 LEN = 16\n\
+         S$ = ReadField$()\n\
+         S$ = \"ok\"\n\
+         PRINT \"[\"; ReadField$(); \"|\"; S$; \"]\"\n\
+         CLOSE #1\n\
+         END\n\
+         FUNCTION ReadField$()\n\
+         FIELD #1, 4 AS Skip$, 4 AS ReadField$\n\
+         LSET ReadField$ = \"ABCD\"\n\
+         END FUNCTION\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "[ABCD|ok]");
+}
+
+/// Type errors in MID$, record fields, control conditions, SELECT CASE,
+/// STRING$, FOR, LOC, and STATIC must be cleanly rejected by sema (exit 1)
+/// rather than reaching codegen and panicking (exit 101).
+#[test]
+fn test_sema_rejects_type_errors_that_formerly_panicked_codegen() {
+    let cases = [
+        // MID$ statement
+        "A$ = \"abc\"\nMID$(A$, \"x\") = \"z\"\n",
+        "A$ = \"abc\"\nMID$(A$, 1, \"x\") = \"z\"\n",
+        "A$ = \"abc\"\nMID$(A$, 1) = 42\n",
+        "N% = 1\nMID$(N%, 1) = \"a\"\n",
+        "DIM A$(3)\nMID$(A$(\"bad\"), 1) = \"a\"\n",
+        // FieldAssign and indexed Expr::Field
+        "TYPE P\nX AS INTEGER\nS AS STRING * 4\nEND TYPE\nDIM A AS P\nA.X = \"hi\"\n",
+        "TYPE P\nX AS INTEGER\nS AS STRING * 4\nEND TYPE\nDIM A AS P\nA.S = 42\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM R(2) AS P\nR(\"bad\").X = 1\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM R(2) AS P\nPRINT R(\"bad\").X\n",
+        // Control flow, DIM, I/O, Unary numeric requirements
+        "IF \"a\" THEN PRINT 1\n",
+        "WHILE \"a\"\nWEND\n",
+        "DO WHILE \"a\"\nLOOP\n",
+        "L:\nON \"a\" GOTO L\n",
+        "L:\nON \"a\" GOSUB L\n",
+        "DIM A(\"a\")\n",
+        "DIM A(1)\nREDIM A(\"a\")\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nFIELD #1, \"a\" AS F$\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nGET #1, \"a\"\n",
+        "OPEN \"x\" FOR RANDOM AS #1\nLOCK #1, \"a\"\n",
+        "PRINT -\"a\"\n",
+        "PRINT NOT \"a\"\n",
+        // SELECT CASE type mismatch
+        "SELECT CASE 1\nCASE \"a\"\nEND SELECT\n",
+        "SELECT CASE \"a\"\nCASE 1\nEND SELECT\n",
+        // STRING$ first argument must be numeric
+        "PRINT STRING$(\"a\", 65)\n",
+        // FOR control variable declared AS STRING or TYPE
+        "DIM S AS STRING\nFOR S = 1 TO 3\nNEXT\n",
+        "TYPE P\nX AS INTEGER\nEND TYPE\nDIM A AS P\nFOR A = 1 TO 3\nNEXT\n",
+        // LOC compile-time file number range check
+        "PRINT LOC(99)\n",
+        // STATIC with undefined TYPE
+        "SUB S\nSTATIC X AS NoSuchType\nEND SUB\n",
+    ];
+    for src in cases {
+        let err = compile_only(src).unwrap_err();
+        assert!(
+            err.is_clean_rejection(),
+            "expected clean rejection (exit 1), got {:?}:\n{src}\nstderr: {}",
+            err.exit_code,
+            err.stderr
+        );
+    }
+}
+
+/// Review finding #2: `FIELD` binds a variable-length string window into the
+/// record buffer; fixed-length strings (`AS STRING * n`) and `TYPE` fields
+/// must be rejected cleanly so GET/PUT cannot read/write past the window.
+#[test]
+fn test_field_rejects_fixed_length_strings() {
+    let cases = [
+        "DIM S AS STRING * 10\nOPEN \"x.dat\" FOR RANDOM AS #1 LEN = 8\nFIELD #1, 4 AS S\n",
+        "TYPE R\n  F AS STRING * 10\nEND TYPE\nDIM X AS R\nOPEN \"x.dat\" FOR RANDOM AS #1 LEN = 8\nFIELD #1, 4 AS X.F\n",
+    ];
+    for src in cases {
+        let err = compile_only(src).unwrap_err();
+        assert!(
+            err.is_clean_rejection(),
+            "expected clean rejection:\n{src}\nstderr: {}",
+            err.stderr
+        );
+        assert!(
+            err.contains("variable-length"),
+            "expected variable-length diagnostic, got: {}",
+            err.stderr
+        );
+    }
 }

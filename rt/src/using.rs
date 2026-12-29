@@ -46,23 +46,45 @@ enum Field {
     Str(usize),
 }
 
-/// The statement running.
+/// One active PRINT USING statement on the heap-allocated frame stack.
 struct Using {
     /// Where the output goes.
     file: i64,
-    fmt: Str,
+    /// Owned heap copy of the format bytes (null when empty).
+    fmt: *mut u8,
+    len: usize,
     /// How far through the format.
     pos: usize,
     /// A field was taken since the format began.
     found: bool,
+    /// Enclosing PRINT USING frame, if any.
+    prev: *mut Using,
 }
 
-static USING: State<Using> = State::new(Using {
-    file: 0,
-    fmt: Str::EMPTY,
-    pos: 0,
-    found: false,
-});
+static USING: State<*mut Using> = State::new(core::ptr::null_mut());
+
+fn active_frame() -> Option<&'static mut Using> {
+    let head = unsafe { *USING.get() };
+    if head.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *head })
+    }
+}
+
+fn pop_frame() {
+    let slot = unsafe { USING.get() };
+    let head = *slot;
+    if !head.is_null() {
+        unsafe {
+            *slot = (*head).prev;
+            if !(*head).fmt.is_null() {
+                sys::free((*head).fmt.cast());
+            }
+            sys::free(head.cast());
+        }
+    }
+}
 
 /// What the format holds at `i`: a field and the position after it, or
 /// None when the character there is text.
@@ -170,8 +192,15 @@ fn field_at(f: &[u8], i: usize) -> Option<(Field, usize)> {
 /// character literal, and anything that is not a field is printed as it
 /// is. None when there is no field to take.
 fn next(stop: bool) -> Option<Field> {
-    let u = unsafe { USING.get() };
-    let (file, fmt) = (u.file, unsafe { u.fmt.bytes() });
+    let u = active_frame()?;
+    let file = u.file;
+    let fmt = unsafe {
+        if u.len == 0 || u.fmt.is_null() {
+            &[]
+        } else {
+            core::slice::from_raw_parts(u.fmt, u.len)
+        }
+    };
     let mut i = u.pos;
     let result = loop {
         if i >= fmt.len() {
@@ -343,31 +372,58 @@ fn render_str(s: &[u8], width: usize, out: &mut [u8]) -> usize {
     o.len
 }
 
-/// The layout buffer.
-static OUT: State<[u8; 2048]> = State::new([0; 2048]);
-
-/// Write to the statement's file.
+/// Write to the active statement's file.
 fn emit(bytes: &[u8]) {
-    let file = unsafe { USING.get() }.file;
-    unsafe { _rt_file_print_string(file, bytes.as_ptr(), bytes.len() as i64) };
+    if let Some(u) = active_frame() {
+        unsafe { _rt_file_print_string(u.file, bytes.as_ptr(), bytes.len() as i64) };
+    }
 }
 
 export! {
     /// Begin a PRINT USING statement on file `file` (0 = the console).
+    /// Copies `fmt` onto the heap and pushes a frame so nested PRINT USING
+    /// calls or format-variable mutations in item expressions stay safe.
     fn _rt_using_start(file: i64, fmt: *const u8, len: i64) {
-        let u = unsafe { USING.get() };
-        u.file = file;
-        u.fmt = Str { ptr: fmt, len: len as usize };
-        u.pos = 0;
-        u.found = false;
+        let frame = unsafe { sys::malloc(core::mem::size_of::<Using>()) }.cast::<Using>();
+        if frame.is_null() {
+            raise(&error::_err_memory[..], 0);
+            return;
+        }
+        let n = len.max(0) as usize;
+        let copy = if n == 0 {
+            core::ptr::null_mut()
+        } else {
+            let p = unsafe { sys::malloc(n) } as *mut u8;
+            if p.is_null() {
+                unsafe { sys::free(frame.cast()) };
+                raise(&error::_err_memory[..], 0);
+                return;
+            }
+            if !fmt.is_null() {
+                unsafe { core::ptr::copy_nonoverlapping(fmt, p, n) };
+            }
+            p
+        };
+        let slot = unsafe { USING.get() };
+        unsafe {
+            frame.write(Using {
+                file,
+                fmt: copy,
+                len: n,
+                pos: 0,
+                found: false,
+                prev: *slot,
+            });
+            *slot = frame;
+        }
     }
 
     /// PRINT USING of a number.
     fn _rt_using_num(x: f64) {
         match next(false) {
             Some(Field::Num(w, d, f)) => {
-                let out = unsafe { OUT.get() };
-                let n = render_num(w, d, f, x, out);
+                let mut out = [0u8; 2048];
+                let n = render_num(w, d, f, x, &mut out);
                 emit(out.get(..n).unwrap_or(&[]));
             }
             Some(Field::Str(_)) => raise(&error::_err_typemismatch[..], 0),
@@ -381,8 +437,8 @@ export! {
             Some(Field::Str(0)) => emit(unsafe { Str { ptr: p, len: len as usize }.bytes() }),
             Some(Field::Str(w)) => {
                 let s = unsafe { Str { ptr: p, len: len as usize }.bytes() };
-                let out = unsafe { OUT.get() };
-                let n = render_str(s, w, out);
+                let mut out = [0u8; 2048];
+                let n = render_str(s, w, &mut out);
                 emit(out.get(..n).unwrap_or(&[]));
             }
             Some(Field::Num(..)) => raise(&error::_err_typemismatch[..], 0),
@@ -391,9 +447,16 @@ export! {
     }
 
     /// Finish a PRINT USING statement: the text after the last field used,
-    /// up to the next one.
+    /// up to the next one, then pop and free the frame.
     fn _rt_using_end() {
         next(true);
+        pop_frame();
+    }
+
+    /// Abandon an active PRINT USING frame on a trapped error without
+    /// printing any remaining literal text.
+    fn _rt_using_abort() {
+        pop_frame();
     }
 }
 
@@ -494,9 +557,12 @@ mod tests {
         assert_eq!(s(b"x", 300).len(), 255);
     }
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Whole statements, to a file, as the asm runtime printed them.
     #[test]
     fn statements_reuse_the_format() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("using.txt");
         let name = path.to_str().unwrap();
@@ -519,5 +585,93 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("a#b  1 ca#b  2 c{nl}hell|x|abc|")
         );
+    }
+
+    #[test]
+    fn nested_and_aborted_frames_isolate_state() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested.txt");
+        let name = path.to_str().unwrap();
+        unsafe { crate::file::_rt_file_open(name.as_ptr(), name.len() as i64, 1, 7) };
+        let outer = "A=## B=##.";
+        let inner = "[&]";
+        unsafe { _rt_using_start(7, outer.as_ptr(), outer.len() as i64) };
+        unsafe { _rt_using_num(1.0) };
+        // Nested frame, aborted mid-flight: outer frame must resume intact.
+        unsafe { _rt_using_start(7, inner.as_ptr(), inner.len() as i64) };
+        unsafe { _rt_using_abort() };
+        // Nested frame run to completion.
+        unsafe { _rt_using_start(7, inner.as_ptr(), inner.len() as i64) };
+        unsafe { _rt_using_str(b"ok".as_ptr(), 2) };
+        unsafe { _rt_using_end() };
+        unsafe { _rt_using_num(2.0) };
+        unsafe { _rt_using_end() };
+        unsafe { crate::file::_rt_file_close(7) };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "A= 1[ok] B= 2.");
+    }
+
+    #[test]
+    fn fuzz_using_fields_and_renders() {
+        const ALPHABET: &[u8] = b"#.,+- $*^_!&\\01239aZ\0\xff";
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let edge_nums = [
+            0.0_f64,
+            -0.0,
+            1.0,
+            -1.0,
+            12345.6789,
+            -9876543.21,
+            1e-300,
+            -1e-300,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let mut out = [0u8; 2048];
+        let mut fmt = Vec::with_capacity(64);
+        let mut text = Vec::with_capacity(64);
+
+        for case in 0..2000 {
+            let len = (next() % 48) as usize;
+            fmt.clear();
+            for _ in 0..len {
+                fmt.push(ALPHABET[(next() as usize) % ALPHABET.len()]);
+            }
+            for i in 0..fmt.len() {
+                if let Some((field, end)) = field_at(&fmt, i) {
+                    assert!(end > i && end <= fmt.len(), "bad field span");
+                    match field {
+                        Field::Num(w, d, f) => {
+                            let x = if case % 2 == 0 {
+                                edge_nums[(next() as usize) % edge_nums.len()]
+                            } else {
+                                f64::from_bits(next())
+                            };
+                            let n = render_num(w, d, f, x, &mut out);
+                            assert!(n <= out.len(), "render_num overflowed buffer");
+                        }
+                        Field::Str(w) => {
+                            let slen = (next() % 40) as usize;
+                            text.clear();
+                            for _ in 0..slen {
+                                text.push((next() & 0xFF) as u8);
+                            }
+                            let n = render_str(&text, w, &mut out);
+                            assert!(n <= out.len(), "render_str overflowed buffer");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

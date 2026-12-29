@@ -34,6 +34,7 @@ const INPUT: i64 = 0;
 const OUTPUT: i64 = 1;
 const APPEND: i64 = 2;
 const RANDOM: i64 = 3;
+const BINARY: i64 = 4;
 
 /// PRINT lays a line out in zones this wide; a comma moves to the next one.
 const PRINT_ZONE: i64 = 14;
@@ -480,10 +481,11 @@ fn line_input(n: i64) -> &'static [u8] {
     &buf[..len]
 }
 
-/// `bytes` with a NUL, in NAME_BUF; None when too long to name a file.
+/// `bytes` with a NUL, in NAME_BUF; None when too long or containing an
+/// embedded NUL (which would otherwise truncate the filename in libc).
 fn c_name(bytes: &[u8]) -> Option<*const c_char> {
     let buf = unsafe { NAME_BUF.get() };
-    if bytes.len() >= NAME_CAP {
+    if bytes.len() >= NAME_CAP || bytes.contains(&0) {
         return None;
     }
     buf[..bytes.len()].copy_from_slice(bytes);
@@ -499,6 +501,7 @@ fn open_error(why: sys::OpenFailure, mode: i64) -> &'static [u8] {
     match why {
         NotFound if mode == INPUT => &error::_err_notfound,
         NotFound | PathNotFound => &error::_err_pathnotfound,
+        AlreadyExists => &error::_err_fileexists,
         Denied => &error::_err_permission,
         BadName => &error::_err_badname,
         Other => &error::_err_access,
@@ -535,6 +538,8 @@ fn bind(n: usize, f: *mut FILE, mode: i64) {
     t.mode[n] = mode;
     t.width[n] = 0;
     t.col[n] = 0;
+    t.reclen[n] = 0;
+    t.recnum[n] = 0;
 }
 
 /// Seek file `n` to record `rec` (0 = the one after the last) for GET or
@@ -552,39 +557,73 @@ fn random_prepare(n: i64, rec: i64, line: i64) -> Option<(*mut FILE, usize, *mut
         raise(&error::_err_badmode[..], line);
         return None;
     }
+    if rec < 0 {
+        raise(&error::_err_domain[..], line);
+        return None;
+    }
     let t = files();
     let reclen = t.reclen[i];
     let rec = if rec > 0 {
         rec
     } else {
-        t.recnum[i].wrapping_add(1)
+        match t.recnum[i].checked_add(1) {
+            Some(next) => next,
+            None => {
+                raise(&error::_err_overflow[..], line);
+                return None;
+            }
+        }
+    };
+    let Some(off) = (rec - 1).checked_mul(reclen) else {
+        raise(&error::_err_overflow[..], line);
+        return None;
     };
     t.recnum[i] = rec;
     // Records are 1-based, so record n starts at (n-1) * reclen.
-    unsafe { sys::seek(f, (rec - 1).wrapping_mul(reclen), sys::SEEK_SET) };
+    if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+        raise(&error::_err_access[..], line);
+        return None;
+    }
     Some((f, reclen as usize, buf))
 }
 
 /// The byte range LOCK covers, as (start, length); a length of 0 is the
 /// whole file. A first record of 0, or a file with no records, is the whole
-/// file; otherwise records first..last, at least one.
-fn lock_range(first: i64, last: i64, reclen: i64) -> (i64, i64) {
-    if first <= 0 || reclen == 0 {
-        return (0, 0);
+/// file; otherwise records first..=last (at least one). None on negative
+/// record numbers or i64 overflow.
+fn lock_range(first: i64, last: i64, reclen: i64) -> Option<(i64, i64)> {
+    if first < 0 {
+        return None;
     }
-    let count = (last - first + 1).max(1);
-    ((first - 1) * reclen, count * reclen)
+    if first == 0 || reclen == 0 {
+        return Some((0, 0));
+    }
+    let count = if last <= first {
+        1
+    } else {
+        last.checked_sub(first)?.checked_add(1)?
+    };
+    let start = (first - 1).checked_mul(reclen)?;
+    let len = count.checked_mul(reclen)?;
+    Some((start, len))
 }
 
 /// LOCK or UNLOCK.
 fn lock(n: i64, first: i64, last: i64, line: i64, on: bool) {
+    if n <= 0 {
+        raise(&error::_err_badfile[..], line);
+        return;
+    }
     let f = stream(n);
     if f.is_null() {
         raise(&error::_err_badfile[..], line);
         return;
     }
     let reclen = slot(n).map_or(0, |i| files().reclen[i]);
-    let (start, len) = lock_range(first, last, reclen);
+    let Some((start, len)) = lock_range(first, last, reclen) else {
+        raise(&error::_err_domain[..], line);
+        return;
+    };
     if !unsafe { sys::lock(f, start, len, on) } {
         raise(&error::_err_permission[..], line);
     }
@@ -635,17 +674,25 @@ fn str_of(s: &'static [u8]) -> Str {
 }
 
 export! {
-    /// OPEN name FOR INPUT/OUTPUT/APPEND AS #n; `mode` 0, 1 or 2.
+    /// OPEN name FOR INPUT/OUTPUT/APPEND/BINARY AS #n; `mode` 0, 1, 2 or 4.
     fn _rt_file_open(name: *const u8, len: i64, mode: i64, n: i64) {
         let Some(cname) = open_name(Str { ptr: name, len: len as usize }, n) else {
             return;
         };
-        let how: &[u8] = match mode {
-            INPUT => b"rb\0",
-            OUTPUT => b"wb\0",
-            _ => b"ab\0",
+        let f = if mode == BINARY {
+            let mut h = unsafe { sys::open(cname, c"r+b".as_ptr()) };
+            if h.is_null() {
+                h = unsafe { sys::open(cname, c"w+b".as_ptr()) };
+            }
+            h
+        } else {
+            let how: &[u8] = match mode {
+                INPUT => b"rb\0",
+                OUTPUT => b"wb\0",
+                _ => b"ab\0",
+            };
+            unsafe { sys::open(cname, how.as_ptr().cast()) }
         };
-        let f = unsafe { sys::open(cname, how.as_ptr().cast()) };
         // A failed open used to be stored anyway, so the program carried on
         // with a NULL handle.
         if f.is_null() {
@@ -663,6 +710,9 @@ export! {
             return;
         }
         bind(n as usize, f, mode);
+        if mode == BINARY {
+            files().reclen[n as usize % FILES] = 1;
+        }
     }
 
     /// OPEN name FOR RANDOM AS #n LEN = reclen.
@@ -733,6 +783,19 @@ export! {
         for n in 1..FILES as i64 {
             unsafe { _rt_file_close(n) };
         }
+    }
+
+    /// FREEFILE: the lowest unused BASIC file number (1..15), or Too many
+    /// files (67) when every slot is open.
+    fn _rt_freefile() -> i32 {
+        let t = files();
+        for (i, s) in t.stream.iter().enumerate().skip(1) {
+            if s.is_null() {
+                return i as i32;
+            }
+        }
+        raise(&error::_err_toomanyfiles[..], 0);
+        0
     }
 
     /// PRINT # of a string.
@@ -828,6 +891,9 @@ export! {
     /// reports the end only after a read has already failed, which would
     /// make EOF() lag by one line.
     fn _rt_file_eof(n: i64) -> i32 {
+        if n <= 0 {
+            return -1;
+        }
         match getc(n) {
             -1 => -1,
             c => {
@@ -838,7 +904,8 @@ export! {
     }
 
     /// LOC(n): for a random file the last record read or written; for a
-    /// sequential one the position in 128-byte blocks, as GW-BASIC counts.
+    /// binary file the current byte offset; for a sequential one the position
+    /// in 128-byte blocks, as GW-BASIC counts.
     fn _rt_file_loc(n: i64) -> f64 {
         let Some(i) = slot(n) else { return 0.0 };
         if !random_buf(n).is_null() {
@@ -850,22 +917,239 @@ export! {
         }
         match unsafe { sys::tell(f) } {
             pos if pos < 0 => 0.0,
+            pos if files().mode[i] == BINARY => pos as f64,
             pos => (pos / 128) as f64,
         }
     }
 
-    /// LOF(n): the file's length in bytes; 0 when it is not open.
+    /// SEEK #n, pos: position file `n` at 1-based record (RANDOM) or 1-based
+    /// byte offset (BINARY / sequential).
+    fn _rt_file_seek_set(n: i64, pos: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        if pos < 1 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let t = files();
+        if t.mode[i] == RANDOM {
+            let Some(off) = (pos - 1).checked_mul(t.reclen[i]) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            // Next GET/PUT without a record number uses recnum + 1 == pos.
+            t.recnum[i] = pos - 1;
+        } else if unsafe { sys::seek(f, pos - 1, sys::SEEK_SET) } < 0 {
+            raise(&error::_err_access[..], line);
+        }
+    }
+
+    /// SEEK(n): next 1-based record (RANDOM) or 1-based byte offset.
+    fn _rt_file_seek_get(n: i64) -> f64 {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], 0);
+            return 0.0;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], 0);
+            return 0.0;
+        }
+        let t = files();
+        if t.mode[i] == RANDOM {
+            (t.recnum[i] + 1) as f64
+        } else {
+            match unsafe { sys::tell(f) } {
+                pos if pos < 0 => 1.0,
+                pos => (pos + 1) as f64,
+            }
+        }
+    }
+
+    /// GET #n, [rec], var: read `len` raw bytes into `dst` (RANDOM or BINARY),
+    /// zero-padding any bytes past EOF.
+    fn _rt_file_read_bytes(n: i64, rec: i64, dst: *mut u8, len: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        let t = files();
+        let mode = t.mode[i];
+        if mode != RANDOM && mode != BINARY {
+            raise(&error::_err_badmode[..], line);
+            return;
+        }
+        if rec < 0 || len < 0 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let nbytes = len as usize;
+        if mode == RANDOM {
+            let reclen = t.reclen[i];
+            if len > reclen {
+                raise(&error::_err_fieldovf[..], line);
+                return;
+            }
+            let r = if rec > 0 {
+                rec
+            } else {
+                match t.recnum[i].checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        raise(&error::_err_overflow[..], line);
+                        return;
+                    }
+                }
+            };
+            let Some(off) = (r - 1).checked_mul(reclen) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            t.recnum[i] = r;
+        } else if rec > 0 {
+            if unsafe { sys::seek(f, rec - 1, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+        } else {
+            // ANSI C requires a positioning call between write and read on "r+b".
+            let _ = unsafe { sys::seek(f, 0, sys::SEEK_CUR) };
+        }
+        if nbytes == 0 || dst.is_null() {
+            return;
+        }
+        let got = unsafe { sys::fread(dst.cast(), 1, nbytes, f) };
+        if got < nbytes {
+            unsafe { ptr::write_bytes(dst.add(got), 0, nbytes - got) };
+        }
+    }
+
+    /// PUT #n, [rec], var: write `len` raw bytes from `src` (RANDOM or BINARY).
+    fn _rt_file_write_bytes(n: i64, rec: i64, src: *const u8, len: i64, line: i64) {
+        let Some(i @ 1..) = slot(n) else {
+            raise(&error::_err_badfile[..], line);
+            return;
+        };
+        let f = files().stream[i];
+        if f.is_null() {
+            raise(&error::_err_badfile[..], line);
+            return;
+        }
+        let t = files();
+        let mode = t.mode[i];
+        if mode != RANDOM && mode != BINARY {
+            raise(&error::_err_badmode[..], line);
+            return;
+        }
+        if rec < 0 || len < 0 {
+            raise(&error::_err_domain[..], line);
+            return;
+        }
+        let nbytes = len as usize;
+        if mode == RANDOM {
+            let reclen = t.reclen[i];
+            if len > reclen {
+                raise(&error::_err_fieldovf[..], line);
+                return;
+            }
+            let r = if rec > 0 {
+                rec
+            } else {
+                match t.recnum[i].checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        raise(&error::_err_overflow[..], line);
+                        return;
+                    }
+                }
+            };
+            let Some(off) = (r - 1).checked_mul(reclen) else {
+                raise(&error::_err_overflow[..], line);
+                return;
+            };
+            if unsafe { sys::seek(f, off, sys::SEEK_SET) } < 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            let mut ok = true;
+            if nbytes > 0 && !src.is_null() {
+                ok = unsafe { sys::fwrite(src.cast(), 1, nbytes, f) } == nbytes;
+            }
+            // Pad remainder of the fixed-length record with zero bytes.
+            let pad = (reclen as usize).saturating_sub(nbytes);
+            if ok && pad > 0 {
+                let zeros = [0u8; 64];
+                let mut left = pad;
+                while left > 0 {
+                    let chunk = left.min(zeros.len());
+                    if unsafe { sys::fwrite(zeros.as_ptr().cast(), 1, chunk, f) } != chunk {
+                        ok = false;
+                        break;
+                    }
+                    left -= chunk;
+                }
+            }
+            if !ok || unsafe { sys::fflush(f) } != 0 {
+                raise(&error::_err_access[..], line);
+                return;
+            }
+            t.recnum[i] = r;
+        } else {
+            if rec > 0 {
+                if unsafe { sys::seek(f, rec - 1, sys::SEEK_SET) } < 0 {
+                    raise(&error::_err_access[..], line);
+                    return;
+                }
+            } else {
+                let _ = unsafe { sys::seek(f, 0, sys::SEEK_CUR) };
+            }
+            let mut ok = true;
+            if nbytes > 0 && !src.is_null() {
+                ok = unsafe { sys::fwrite(src.cast(), 1, nbytes, f) } == nbytes;
+            }
+            if !ok || unsafe { sys::fflush(f) } != 0 {
+                raise(&error::_err_access[..], line);
+            }
+        }
+    }
+
+    /// LOF(n): the file's length in bytes; 0 when it is not open or unseekable.
     fn _rt_file_lof(n: i64) -> f64 {
+        if n <= 0 {
+            return 0.0;
+        }
         let f = stream(n);
         if f.is_null() {
             return 0.0;
         }
         unsafe {
             let pos = sys::tell(f);
-            sys::seek(f, 0, sys::SEEK_END);
+            if pos < 0 || sys::seek(f, 0, sys::SEEK_END) < 0 {
+                return 0.0;
+            }
             let end = sys::tell(f);
-            sys::seek(f, pos, sys::SEEK_SET);
-            end as f64
+            let _ = sys::seek(f, pos, sys::SEEK_SET);
+            if end < 0 { 0.0 } else { end as f64 }
         }
     }
 
@@ -954,9 +1238,10 @@ export! {
     /// and a reader on another handle see it now.
     fn _rt_file_put(n: i64, rec: i64, line: i64) {
         if let Some((f, reclen, buf)) = random_prepare(n, rec, line) {
-            unsafe {
-                sys::fwrite(buf.cast(), 1, reclen, f);
-                sys::fflush(f);
+            let wrote = unsafe { sys::fwrite(buf.cast(), 1, reclen, f) };
+            let flushed = unsafe { sys::fflush(f) };
+            if wrote != reclen || flushed != 0 {
+                raise(&error::_err_access[..], line);
             }
         }
     }
@@ -1421,10 +1706,13 @@ mod tests {
 
     #[test]
     fn lock_ranges() {
-        assert_eq!(lock_range(0, 0, 10), (0, 0));
-        assert_eq!(lock_range(3, 0, 0), (0, 0));
-        assert_eq!(lock_range(3, 5, 10), (20, 30));
-        assert_eq!(lock_range(3, 1, 10), (20, 10));
+        assert_eq!(lock_range(0, 0, 10), Some((0, 0)));
+        assert_eq!(lock_range(3, 0, 0), Some((0, 0)));
+        assert_eq!(lock_range(3, 5, 10), Some((20, 30)));
+        assert_eq!(lock_range(3, 1, 10), Some((20, 10)));
+        assert_eq!(lock_range(-1, 5, 10), None);
+        assert_eq!(lock_range(1, i64::MAX, 10), None);
+        assert_eq!(lock_range(i64::MAX, i64::MAX, 10), None);
     }
 
     #[test]

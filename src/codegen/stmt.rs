@@ -11,8 +11,10 @@ impl FnGen<'_> {
     pub(super) fn gen_main(&mut self, program: &Program) {
         // The handler reads and writes main's variables in memory, so what
         // it mentions is kept there (`ssa::handler_names`); the rest of
-        // main's scalars are SSA values even in a trapping program.
-        self.ssa_enabled = true;
+        // main's scalars are SSA values even in a trapping program. Programs
+        // using CLEAR keep module scalars in memory so `_clear_module_state`
+        // can reset every variable regardless of statement order.
+        self.ssa_enabled = !self.cg.has_clear;
         self.branch_targets = ssa::branch_targets(&program.statements);
         self.reserve_array_descriptors();
         if self.cg.gosub_used {
@@ -30,6 +32,12 @@ impl FnGen<'_> {
             let count = self.iconst(types::I64, items as i64);
             self.call_rt("_rt_data_init", &[table, count]);
         }
+        // Capture `(argc, argv)` for COMMAND$ before any BASIC statement runs.
+        let entry = self.b.current_block().expect("main entry block");
+        let params = self.b.block_params(entry).to_vec();
+        let argc = self.b.ins().sextend(types::I64, params[0]);
+        let argv = params[1];
+        self.call_rt("_rt_set_args", &[argc, argv]);
         // The console is file handle 0, and each platform's runtime seeds
         // that slot its own way.
         self.call_rt("_rt_platform_init", &[]);
@@ -43,6 +51,107 @@ impl FnGen<'_> {
         }
         let zero = self.iconst(types::I32, 0);
         self.b.ins().return_(&[zero]);
+        self.after_terminator();
+    }
+
+    /// Lower `_clear_module_state(line)`: verify no module array is currently
+    /// locked by an active by-reference call, then free every owned module
+    /// string, record string, and array allocation, and zero every module
+    /// variable, record, and array descriptor.
+    pub(super) fn gen_clear(&mut self) {
+        let entry = self.b.current_block().expect("clear entry block");
+        let line_param = self.b.block_params(entry)[0];
+        let exit = self.b.create_block();
+        self.exit_block = Some(exit);
+
+        let mut arrs: Vec<(String, ArrayInfo)> = self
+            .cg
+            .arrays
+            .iter()
+            .map(|(k, a)| (k.clone(), *a))
+            .collect();
+        arrs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Refuse CLEAR while any module array is held by reference (e.g. from
+        // an ON ERROR handler entered during a SUB/FUNCTION call) BEFORE
+        // freeing or zeroing any state.
+        if self.cg.opts.checks {
+            for (_, info) in &arrs {
+                let locks = self.load(types::I64, info.lock());
+                let locked = self.b.ins().icmp_imm_s(IntCC::NotEqual, locks, 0);
+                let fail = self.b.create_block();
+                let ok = self.b.create_block();
+                self.b.set_cold_block(fail);
+                self.brif(locked, fail, ok);
+                self.switch_sealed(fail);
+                let msg = self.rt_data_addr("_err_dupdef");
+                self.call("_rt_error", &[msg, line_param]);
+                if self.cg.traps {
+                    self.b.ins().jump(exit, &[]);
+                } else {
+                    self.b.ins().trap(TrapCode::unwrap_user(1));
+                }
+                self.switch_sealed(ok);
+            }
+        }
+
+        let zero = self.iconst(types::I64, 0);
+
+        // Plain module scalars and strings.
+        let mut vars: Vec<(String, VarInfo)> =
+            self.cg.vars.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, info) in vars {
+            if info.data_type == DataType::String {
+                self.free_slot_str(info.loc);
+            } else {
+                self.store(zero, info.loc);
+            }
+        }
+
+        // Typed module variables and TYPE records.
+        let mut recs: Vec<(String, Loc)> = self
+            .cg
+            .record_vars
+            .iter()
+            .map(|(k, l)| (k.clone(), *l))
+            .collect();
+        recs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, loc) in recs {
+            if let Some(ty) = self
+                .cg
+                .symbols
+                .typed_var(&crate::sema::Scope::Module, &name)
+                .cloned()
+            {
+                self.free_record_strings(loc, &ty);
+                let words = self.cg.symbols.type_words(&ty);
+                for w in 0..words {
+                    self.store(zero, loc.offset(8 * w));
+                }
+            }
+        }
+
+        // Module arrays: release element buffers (and strings inside them) and
+        // clear descriptors so they return to undimensioned state.
+        for (name, info) in arrs {
+            self.free_array_storage(&name, info.loc, info.ndims);
+            let desc_words = (storage::descriptor_bytes(info.ndims) / 8) as i32;
+            for w in 0..desc_words {
+                self.store(zero, info.loc.offset(8 * w));
+            }
+        }
+
+        if self.cg.gosub_used {
+            let top = self.global_addr("_gosub_stack", GOSUB_STACK_SIZE as u32);
+            let top = self.b.ins().iadd_imm_s(top, GOSUB_STACK_SIZE);
+            let sp = self.global_addr("_gosub_sp", 8);
+            self.b.ins().store(MemFlagsData::trusted(), top, sp, 0);
+        }
+
+        self.b.ins().jump(exit, &[]);
+        self.switch_sealed(exit);
+        self.b.ins().return_(&[]);
         self.after_terminator();
     }
 
@@ -154,15 +263,7 @@ impl FnGen<'_> {
                 let (loc, ty) = self.typed_storage(name).expect("guarded above");
                 if let TypeRef::Record(_) = &ty {
                     // Assigning one whole record to another copies its words.
-                    let words = self.cg.symbols.type_words(&ty);
-                    let src = match value {
-                        Expr::Variable(_) | Expr::ArrayAccess { .. } | Expr::FnCall { .. } => {
-                            self.record_addr(value)
-                        }
-                        _ => None,
-                    };
-                    let _ = words;
-                    if let Some(src) = src {
+                    if let Some(src) = self.record_addr(value) {
                         self.copy_record(loc, src, &ty);
                     }
                     return;
@@ -231,11 +332,20 @@ impl FnGen<'_> {
             | StmtKind::Field { .. }
             | StmtKind::SetField { .. }
             | StmtKind::GetPut { .. }
+            | StmtKind::Seek { .. }
             | StmtKind::Lock { .. }
             | StmtKind::Locate { .. }
             | StmtKind::Color { .. }
-            | StmtKind::Cls
-            | StmtKind::Beep => self.gen_io_stmt(stmt),
+            | StmtKind::Cls(_)
+            | StmtKind::Beep
+            | StmtKind::Kill(_)
+            | StmtKind::Name { .. }
+            | StmtKind::Mkdir(_)
+            | StmtKind::Rmdir(_)
+            | StmtKind::Chdir(_)
+            | StmtKind::Environ(_)
+            | StmtKind::Shell(_)
+            | StmtKind::Sleep(_) => self.gen_io_stmt(stmt),
 
             StmtKind::Resume(_) | StmtKind::OnError(_) | StmtKind::RaiseError(_) => {
                 self.gen_trap_stmt(stmt)
@@ -280,8 +390,7 @@ impl FnGen<'_> {
                 self.free_temps();
                 self.brif(c, body_b, exit);
                 self.switch_sealed(body_b);
-                // WHILE is a DO-family loop for EXIT DO purposes.
-                self.loop_stack.push((false, exit));
+                self.loop_stack.push((LoopKind::While, exit));
                 self.gen_body(body);
                 self.loop_stack.pop();
                 self.b.ins().jump(head, &[]);
@@ -312,7 +421,7 @@ impl FnGen<'_> {
                     }
                     self.switch_sealed(body_b);
                 }
-                self.loop_stack.push((false, exit));
+                self.loop_stack.push((LoopKind::Do, exit));
                 self.gen_body(body);
                 self.loop_stack.pop();
                 match condition {
@@ -448,8 +557,13 @@ impl FnGen<'_> {
                     Some(_) => None,
                 };
                 let s = self.gen_i64(start);
+                self.check_range(s, 1, None, RtError::Domain);
                 let n = match len {
-                    Some(e) => self.gen_i64(e),
+                    Some(e) => {
+                        let n = self.gen_i64(e);
+                        self.check_range(n, 0, None, RtError::Domain);
+                        n
+                    }
                     // No length given: replace as much as the value provides.
                     None => self.iconst(types::I64, 0x7FFF_FFFF),
                 };
@@ -536,12 +650,16 @@ impl FnGen<'_> {
                 }
             }
 
-            StmtKind::ExitLoop { is_for } => {
+            StmtKind::ExitLoop(kind) => {
                 let target = self
                     .loop_stack
                     .iter()
                     .rev()
-                    .find(|(f, _)| f == is_for)
+                    .find(|(k, _)| match kind {
+                        LoopKind::For => *k == LoopKind::For,
+                        LoopKind::Do => matches!(k, LoopKind::Do | LoopKind::While),
+                        LoopKind::While => *k == LoopKind::While,
+                    })
                     .map(|(_, b)| *b);
                 if let Some(b) = target {
                     self.jump(b);
@@ -569,6 +687,20 @@ impl FnGen<'_> {
                         self.store(z, info.loc.offset(8 * w));
                     }
                 }
+            }
+
+            StmtKind::Clear(args) => {
+                for e in args {
+                    let _ = self.gen_double(e);
+                }
+                let line = self.iconst(types::I64, i64::from(self.report_line()));
+                let id = self.cg.funcs["_clear_module_state"];
+                let fref = self.func_ref(id);
+                self.b.ins().call(fref, &[line]);
+                self.error_check();
+                self.call_rt("_rt_file_close_all", &[]);
+                let zero = self.iconst(types::I64, 0);
+                self.call_rt("_rt_restore", &[zero]);
             }
 
             StmtKind::Randomize(seed) => {
@@ -609,7 +741,7 @@ impl FnGen<'_> {
     /// The record type an lvalue expression denotes, if it denotes a whole
     /// record: a record variable, an element of an array of records, or a
     /// field that is itself a record.
-    fn record_type_of(&self, e: &Expr) -> Option<TypeRef> {
+    pub(super) fn record_type_of(&self, e: &Expr) -> Option<TypeRef> {
         let ty = match e {
             Expr::Variable(n) => self.typed_var(n)?,
             Expr::ArrayAccess { name, .. } | Expr::FnCall { name, .. } => {
@@ -888,7 +1020,7 @@ impl FnGen<'_> {
             }
         }
         self.switch_sealed(body_b);
-        self.loop_stack.push((true, exit));
+        self.loop_stack.push((LoopKind::For, exit));
         self.gen_body(body);
         self.loop_stack.pop();
 
@@ -913,7 +1045,11 @@ impl FnGen<'_> {
                 self.check(of, RtError::Overflow);
                 r
             }
-            _ => self.b.ins().fadd(c, stepv),
+            _ => {
+                let r = self.b.ins().fadd(c, stepv);
+                self.check_float(r);
+                r
+            }
         };
         self.store_place(&place, Val::Num(ct, next));
         self.b.ins().jump(head, &[]);
@@ -970,6 +1106,12 @@ impl FnGen<'_> {
                 }
                 self.b.ins().jump(next, &[]);
                 self.switch_sealed(body_b);
+            }
+            // Free the selector string before entering the matching CASE body:
+            // no later CASE will ever compare against it, so early exits
+            // (EXIT FOR/DO/SUB, GOTO, RETURN, RESUME) cannot leak it.
+            if is_string {
+                self.free_slot_str(Loc::Stack(slot, 0));
             }
             self.gen_body(body);
             self.b.ins().jump(end, &[]);

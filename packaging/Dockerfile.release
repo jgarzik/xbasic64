@@ -1,0 +1,26 @@
+# Runtime image packaging a pre-built, CI-verified xbasic64 binary.
+# Includes gcc and libc6-dev so ahead-of-time linking (`xbasic64 prog.bas`)
+# works alongside `xbasic64 run prog.bas`.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      gcc \
+      libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+LABEL org.opencontainers.image.title="xbasic64" \
+      org.opencontainers.image.description="Native BASIC compiler (x86-64, aarch64) targeting 1980s-era BASIC dialects" \
+      org.opencontainers.image.source="https://github.com/jgarzik/xbasic64" \
+      org.opencontainers.image.licenses="MIT"
+
+COPY xbasic64 /usr/local/bin/xbasic64
+COPY LICENSE /usr/share/licenses/xbasic64/LICENSE
+COPY README.md /usr/share/doc/xbasic64/README.md
+COPY LANGREF.md /usr/share/doc/xbasic64/LANGREF.md
+RUN mkdir -p /work && chown ubuntu:ubuntu /work
+
+USER ubuntu
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/xbasic64"]

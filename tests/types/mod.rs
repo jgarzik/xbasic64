@@ -983,3 +983,176 @@ fn test_reachable_typed_scalars() {
         assert_eq!(&crate::common::lines(&out), want, "{src}");
     }
 }
+
+/// LSET/RSET on an unassigned fixed-length string must allocate its own buffer
+/// rather than overwriting the shared global `_fixed_nuls`.
+#[test]
+fn test_lset_rset_on_unassigned_fixed_string_does_not_corrupt_others() {
+    let out = compile_and_run(
+        "DIM A$ AS STRING * 5\n\
+         DIM B$ AS STRING * 5\n\
+         LSET A$ = \"HELLO\"\n\
+         PRINT A$; \"|\"; ASC(B$)\n\
+         DIM C$ AS STRING * 5\n\
+         RSET C$ = \"XY\"\n\
+         PRINT C$; \"|\"; ASC(B$)\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["HELLO| 0", "XY| 0"]);
+}
+
+/// Passing an array declared with `AS T` to a procedure expecting a different
+/// `AS` element type (scalar or TYPE) must be rejected by sema.
+#[test]
+fn test_array_argument_checks_declared_as_type() {
+    for src in [
+        "DIM A(5) AS INTEGER\nCALL P(A())\nSUB P(X() AS DOUBLE)\nEND SUB\n",
+        "TYPE T1\nX AS INTEGER\nEND TYPE\nTYPE T2\nX AS DOUBLE\nEND TYPE\n\
+         DIM A(5) AS T1\nCALL P(A())\nSUB P(X() AS T2)\nEND SUB\n",
+        "TYPE T1\nX AS INTEGER\nEND TYPE\n\
+         DIM A(5) AS T1\nCALL P(A())\nSUB P(X() AS DOUBLE)\nEND SUB\n",
+    ] {
+        let err = crate::common::compile_only(src).expect_err(src);
+        assert!(err.is_clean_rejection(), "{src}: {}", err.stderr);
+        assert!(err.contains("wrong type"), "{src}: {}", err.stderr);
+    }
+}
+
+/// Using an array of records textually before its `DIM` (reached via GOTO)
+/// must know the record element stride without panicking in codegen.
+#[test]
+fn test_record_array_used_before_textual_dim() {
+    let out = compile_and_run(
+        "TYPE Rec\n\
+             X AS LONG\n\
+             Y AS LONG\n\
+         END TYPE\n\
+         GOTO Make\n\
+         UseIt:\n\
+         PRINT R(1).X; R(1).Y\n\
+         END\n\
+         Make:\n\
+         DIM R(3) AS Rec\n\
+         R(1).X = 42\n\
+         R(1).Y = 99\n\
+         GOTO UseIt\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "42  99");
+}
+
+/// Whole-record assignment from a nested record field copies the record, and
+/// assigning a non-record or mismatched record to a record array element is
+/// rejected by sema.
+#[test]
+fn test_record_assignment_from_nested_field_and_array_type_check() {
+    let out = compile_and_run(
+        "TYPE Inner\n\
+             A AS INTEGER\n\
+             S AS STRING * 3\n\
+         END TYPE\n\
+         TYPE Outer\n\
+             Child AS Inner\n\
+         END TYPE\n\
+         DIM O AS Outer\n\
+         DIM I AS Inner\n\
+         O.Child.A = 7\n\
+         O.Child.S = \"XYZ\"\n\
+         I = O.Child\n\
+         PRINT I.A; I.S\n",
+    )
+    .unwrap();
+    assert_eq!(out.trim(), "7 XYZ");
+
+    for bad in [
+        "TYPE T1\nX AS INTEGER\nEND TYPE\nDIM A(2) AS T1\nA(1) = 42\n",
+        "TYPE T1\nX AS INTEGER\nEND TYPE\nTYPE T2\nX AS INTEGER\nEND TYPE\n\
+         DIM A(2) AS T1\nDIM B AS T2\nA(1) = B\n",
+    ] {
+        let err = crate::common::compile_only(bad).expect_err(bad);
+        assert!(err.is_clean_rejection(), "{bad}: {}", err.stderr);
+    }
+}
+
+/// `DEFINT`/`DEF*` must not rewrite names explicitly declared with `AS`
+/// (scalars, records, arrays, or procedure parameters).
+#[test]
+fn test_def_type_preserves_as_declared_vars_records_and_params() {
+    let out = compile_and_run(
+        "DEFINT A-Z\n\
+         TYPE Point\n\
+             X AS DOUBLE\n\
+             Y AS DOUBLE\n\
+         END TYPE\n\
+         DIM SHARED G AS STRING\n\
+         DIM S AS STRING\n\
+         DIM P AS Point\n\
+         DIM Arr(2) AS STRING\n\
+         S = \"hi\"\n\
+         G = \"glob\"\n\
+         P.X = 1.5\n\
+         P.Y = 2.5\n\
+         Arr(1) = \"elem\"\n\
+         CALL Show(S, P)\n\
+         PRINT G; \"|\"; Arr(1)\n\
+         END\n\
+         SUB Show(T AS STRING, Q AS Point)\n\
+             DIM LocStr AS STRING\n\
+             LocStr = T + \"!\"\n\
+             PRINT LocStr; Q.X; Q.Y\n\
+         END SUB\n",
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec!["hi! 1.5  2.5", "glob|elem"]
+    );
+}
+
+/// Scalar `A` and array `A()` live in separate namespaces even when declared
+/// with `AS` types.
+#[test]
+fn test_scalar_and_array_typed_namespaces_stay_separate() {
+    let out = compile_and_run(
+        "DIM A AS STRING * 4\n\
+         DIM A(3) AS INTEGER\n\
+         A = \"HI\"\n\
+         A(1) = 42\n\
+         PRINT \"[\"; A; \"]\"; A(1)\n\
+         DIM B(3) AS STRING * 3\n\
+         B = 7.5\n\
+         B(1) = \"OK\"\n\
+         PRINT B; \"[\"; B(1); \"]\"\n",
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["[HI  ] 42", "7.5 [OK ]"]);
+}
+
+/// Review finding #3: under `DEFINT`, an untyped parameter in `DEF FN`, `SUB`,
+/// or `FUNCTION` shadows a module-level `AS DOUBLE` variable and must receive
+/// the `DEF*` default type rather than binding to the module variable.
+#[test]
+fn test_def_type_untyped_param_shadows_module_as_var() {
+    let out = compile_and_run(
+        r#"
+DEFINT A-Z
+DIM SHARED X AS DOUBLE
+X = 50
+DEF FNA(X) = X + 1
+PRINT FNA(3)
+K = 7
+CALL ShowParam(K)
+PRINT GetParam(9)
+PRINT X
+END
+SUB ShowParam(X)
+    PRINT X
+END SUB
+FUNCTION GetParam(X)
+    GetParam = X * 2
+END FUNCTION
+"#,
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["4", "7", "18", "50"]);
+}

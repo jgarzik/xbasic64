@@ -29,7 +29,7 @@ use crate::codegen::{self, Options};
 use crate::parser::Program;
 use crate::sema::Symbols;
 use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
 use std::io::Write;
 use xbasic64_rt as rt;
 
@@ -38,34 +38,54 @@ use xbasic64_rt as rt;
 const ARENA_START: usize = 64 << 20;
 const ARENA_MAX: usize = 1 << 30;
 
-/// Compile `program` and run it; returns only if it cannot be compiled.
-pub fn run(program: &Program, symbols: &Symbols, opts: Options) -> String {
+/// Compile `program` and run it with `prog_args`; returns only if it cannot
+/// be compiled.
+pub fn run(
+    program: &Program,
+    symbols: &Symbols,
+    opts: Options,
+    prog_name: &str,
+    prog_args: &[String],
+) -> String {
     let mut arena = ARENA_START;
-    let lowered = loop {
+    let (module, main_id) = loop {
         let module = match new_module(arena) {
             Ok(m) => m,
             Err(e) => return e,
         };
-        match codegen::lower(program, symbols.clone(), opts, module, false, false) {
-            Ok(l) => break l,
+        let mut lowered = match codegen::lower(program, symbols.clone(), opts, module, false, false)
+        {
+            Ok(l) => l,
             // Lowering defines each function as it goes, so a full arena
             // shows as an error part-way; lower again into a larger one.
-            Err(e) if e.contains("exhausted") && arena < ARENA_MAX => arena *= 2,
+            Err(e) if e.contains("exhausted") && arena < ARENA_MAX => {
+                arena *= 2;
+                continue;
+            }
             Err(e) => return e,
+        };
+        match lowered.module.finalize_definitions() {
+            Ok(()) => break (lowered.module, lowered.main),
+            Err(e) if e.to_string().contains("exhausted") && arena < ARENA_MAX => {
+                arena *= 2;
+            }
+            Err(e) => return e.to_string(),
         }
     };
-    let mut module = lowered.module;
-    if let Err(e) = module.finalize_definitions() {
-        return e.to_string();
+    let main = module.get_finalized_function(main_id);
+    // `main` has the platform's C convention: `int main(int argc, char **argv)`.
+    let main: extern "C" fn(i32, *const *const c_char) -> i32 =
+        unsafe { std::mem::transmute(main) };
+    let mut c_args: Vec<CString> = Vec::with_capacity(1 + prog_args.len());
+    c_args.push(CString::new(prog_name.replace('\0', "")).unwrap_or_default());
+    for a in prog_args {
+        c_args.push(CString::new(a.replace('\0', "")).unwrap_or_default());
     }
-    let main = module.get_finalized_function(lowered.main);
-    // `main` has the platform's C convention: `codegen::lower` declares it
-    // with the target's default, as an executable's C runtime calls it.
-    let main: extern "C" fn() -> i32 = unsafe { std::mem::transmute(main) };
+    let c_ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
     // The program writes through the C library's stdout; nothing of the
     // compiler's own may be left waiting in front of it.
     let _ = std::io::stdout().flush();
-    let status = main();
+    let status = main(c_ptrs.len() as i32, c_ptrs.as_ptr());
     // What an executable's C runtime does on return from main. Windows'
     // ExitProcess, under std's exit, would not flush the C library.
     rt::sys::flush_all();
@@ -114,9 +134,11 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
             rt::data::_rt_array_autodim as *const u8,
         ),
         ("_rt_beep", rt::math::_rt_beep as *const u8),
+        ("_rt_chdir", rt::os::_rt_chdir as *const u8),
         ("_rt_chr", rt::string::_rt_chr as *const u8),
         ("_rt_cls", rt::math::_rt_cls as *const u8),
         ("_rt_color", rt::math::_rt_color as *const u8),
+        ("_rt_command", rt::os::_rt_command as *const u8),
         ("_rt_cvd", rt::file::_rt_cvd as *const u8),
         ("_rt_cvi", rt::file::_rt_cvi as *const u8),
         ("_rt_cvl", rt::file::_rt_cvl as *const u8),
@@ -124,6 +146,8 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_data_init", rt::data::_rt_data_init as *const u8),
         ("_rt_date", rt::math::_rt_date as *const u8),
         ("_rt_end", rt::error::_rt_end as *const u8),
+        ("_rt_environ_get", rt::os::_rt_environ_get as *const u8),
+        ("_rt_environ_set", rt::os::_rt_environ_set as *const u8),
         ("_rt_erl", rt::error::_rt_erl as *const u8),
         ("_rt_err", rt::error::_rt_err as *const u8),
         ("_rt_error", rt::error::_rt_error as *const u8),
@@ -186,7 +210,24 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
             rt::file::_rt_file_print_tab as *const u8,
         ),
         ("_rt_file_put", rt::file::_rt_file_put as *const u8),
+        (
+            "_rt_file_read_bytes",
+            rt::file::_rt_file_read_bytes as *const u8,
+        ),
+        (
+            "_rt_file_seek_get",
+            rt::file::_rt_file_seek_get as *const u8,
+        ),
+        (
+            "_rt_file_seek_set",
+            rt::file::_rt_file_seek_set as *const u8,
+        ),
+        (
+            "_rt_file_write_bytes",
+            rt::file::_rt_file_write_bytes as *const u8,
+        ),
         ("_rt_fixed", rt::string::_rt_fixed as *const u8),
+        ("_rt_freefile", rt::file::_rt_freefile as *const u8),
         ("_rt_hex", rt::string::_rt_hex as *const u8),
         (
             "_rt_input_field_num",
@@ -199,6 +240,7 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_input_line", rt::input::_rt_input_line as *const u8),
         ("_rt_input_string", rt::input::_rt_input_string as *const u8),
         ("_rt_instr", rt::string::_rt_instr as *const u8),
+        ("_rt_kill", rt::os::_rt_kill as *const u8),
         ("_rt_lcase", rt::string::_rt_lcase as *const u8),
         ("_rt_left", rt::string::_rt_left as *const u8),
         ("_rt_locate", rt::math::_rt_locate as *const u8),
@@ -208,6 +250,8 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_mid", rt::string::_rt_mid as *const u8),
         ("_rt_mid_assign", rt::string::_rt_mid_assign as *const u8),
         ("_rt_mk", rt::file::_rt_mk as *const u8),
+        ("_rt_mkdir", rt::os::_rt_mkdir as *const u8),
+        ("_rt_name", rt::os::_rt_name as *const u8),
         ("_rt_oct", rt::string::_rt_oct as *const u8),
         (
             "_rt_platform_init",
@@ -225,9 +269,13 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_read_string", rt::data::_rt_read_string as *const u8),
         ("_rt_restore", rt::data::_rt_restore as *const u8),
         ("_rt_right", rt::string::_rt_right as *const u8),
+        ("_rt_rmdir", rt::os::_rt_rmdir as *const u8),
         ("_rt_rnd", rt::math::_rt_rnd as *const u8),
         ("_rt_rset", rt::file::_rt_rset as *const u8),
         ("_rt_rtrim", rt::string::_rt_rtrim as *const u8),
+        ("_rt_set_args", rt::os::_rt_set_args as *const u8),
+        ("_rt_shell", rt::os::_rt_shell as *const u8),
+        ("_rt_sleep", rt::os::_rt_sleep as *const u8),
         ("_rt_space", rt::string::_rt_space as *const u8),
         ("_rt_stop", rt::error::_rt_stop as *const u8),
         ("_rt_str", rt::string::_rt_str as *const u8),
@@ -240,6 +288,7 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_rt_timer", rt::math::_rt_timer as *const u8),
         ("_rt_ucase", rt::string::_rt_ucase as *const u8),
         ("_rt_unlock", rt::file::_rt_unlock as *const u8),
+        ("_rt_using_abort", rt::using::_rt_using_abort as *const u8),
         ("_rt_using_end", rt::using::_rt_using_end as *const u8),
         ("_rt_using_num", rt::using::_rt_using_num as *const u8),
         ("_rt_using_start", rt::using::_rt_using_start as *const u8),
@@ -268,8 +317,10 @@ fn symbols() -> Vec<(&'static str, *const u8)> {
         ("_err_permission", rt::error::_err_permission.as_ptr()),
         ("_err_notfound", rt::error::_err_notfound.as_ptr()),
         ("_err_alreadyopen", rt::error::_err_alreadyopen.as_ptr()),
+        ("_err_fileexists", rt::error::_err_fileexists.as_ptr()),
         ("_err_pastend", rt::error::_err_pastend.as_ptr()),
         ("_err_badname", rt::error::_err_badname.as_ptr()),
+        ("_err_toomanyfiles", rt::error::_err_toomanyfiles.as_ptr()),
         ("_err_access", rt::error::_err_access.as_ptr()),
         ("_err_pathnotfound", rt::error::_err_pathnotfound.as_ptr()),
         ("_err_unprintable", rt::error::_err_unprintable.as_ptr()),

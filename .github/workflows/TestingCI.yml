@@ -2,33 +2,54 @@ name: Rust
 
 on:
   push:
+    branches: [master]
   pull_request:
+    branches: [master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   linux-ubuntu:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Fetch
-        run: cargo fetch
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64
+          cache-on-failure: true
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Run tests
-        run: cargo test --release --verbose
+        run: cargo test --release --locked --verbose
+      # Run unit tests in debug mode too so debug_assert! checks are exercised
+      # without paying debug codegen cost on the full integration suite.
+      - name: Run unit tests in debug mode
+        run: cargo test --lib --bins --locked
       # The integration suite again, every program run by `xbasic64 run`
       # (compiled into memory, in the compiler's process) instead of as an
       # executable: the two must agree.
       - name: Run tests through the JIT
-        run: cargo test --release --test integration
+        run: cargo test --release --locked --test integration
         env:
           XB_JIT: "1"
       - name: Run fmt check
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets -- -D warnings
       # The examples are the only programs compiled and run end to end through
       # the real driver -- shelling out to the linker -- rather
       # than through the test harness.
@@ -42,34 +63,61 @@ jobs:
             /tmp/example </dev/null >/dev/null
             ./target/release/xbasic64 run "$f" </dev/null >/dev/null
           done
+      - name: Smoke-test .tar.gz, .deb, .rpm, and Docker packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+          pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          python3 scripts/package_release.py \
+            --version "v${pkg_ver}" \
+            --binary target/release/xbasic64 \
+            --arch x86_64 \
+            --out-dir dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          sudo dpkg -i dist/*.deb
+          /usr/bin/xbasic64 --version
+          /usr/bin/xbasic64 run examples/hello.bas >/dev/null
+          /usr/bin/xbasic64 examples/hello.bas -o /tmp/deb-hello
+          /tmp/deb-hello >/dev/null
+          sudo dpkg -r xbasic64
+          rpm -qpi dist/*.rpm
+          rpm -qpl dist/*.rpm
+          mkdir -p docker-ctx
+          cp target/release/xbasic64 LICENSE README.md LANGREF.md docker-ctx/
+          docker build -f packaging/Dockerfile.release -t xbasic64:smoke docker-ctx
+          docker run --rm xbasic64:smoke --version
+          docker run --rm -v "$PWD/examples:/work:ro" xbasic64:smoke run /work/hello.bas >/dev/null
+          docker run --rm --entrypoint bash -v "$PWD/examples:/src:ro" xbasic64:smoke -c \
+            'xbasic64 /src/hello.bas -o /work/hello && /work/hello >/dev/null'
 
   linux-aarch64:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Fetch
-        run: cargo fetch
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-aarch64
+          cache-on-failure: true
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Run tests
-        run: cargo test --release --verbose
-      # The integration suite again, every program run by `xbasic64 run`
-      # (compiled into memory, in the compiler's process) instead of as an
-      # executable: the two must agree.
+        run: cargo test --release --locked --verbose
       - name: Run tests through the JIT
-        run: cargo test --release --test integration
+        run: cargo test --release --locked --test integration
         env:
           XB_JIT: "1"
       - name: Run fmt check
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --release --all-targets -- -D warnings
-      # The examples are the only programs compiled and run end to end through
-      # the real driver -- shelling out to the linker -- rather
-      # than through the test harness.
+        run: cargo clippy --release --locked --all-targets -- -D warnings
       - name: Compile and run the examples
         shell: bash
         run: |
@@ -83,31 +131,30 @@ jobs:
 
   macos-arm64:
     runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Fetch
-        run: cargo fetch
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64
+          cache-on-failure: true
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Run tests
-        run: cargo test --release --verbose
-      # The integration suite again, every program run by `xbasic64 run`
-      # (compiled into memory, in the compiler's process) instead of as an
-      # executable: the two must agree.
+        run: cargo test --release --locked --verbose
       - name: Run tests through the JIT
-        run: cargo test --release --test integration
+        run: cargo test --release --locked --test integration
         env:
           XB_JIT: "1"
       - name: Run fmt check
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --release --all-targets -- -D warnings
-      # The examples are the only programs compiled and run end to end through
-      # the real driver -- shelling out to the linker -- rather
-      # than through the test harness.
+        run: cargo clippy --release --locked --all-targets -- -D warnings
       - name: Compile and run the examples
         shell: bash
         run: |
@@ -121,8 +168,11 @@ jobs:
 
   windows-native:
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -133,21 +183,24 @@ jobs:
         run: echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x86_64
+          cache-on-failure: true
       - name: Build
-        run: cargo build --release --verbose
+        run: cargo build --release --locked --verbose
       - name: Run tests
-        run: cargo test --release --verbose
-      # The integration suite again, every program run by `xbasic64 run`
-      # (compiled into memory, in the compiler's process) instead of as an
-      # executable: the two must agree.
+        run: cargo test --release --locked --verbose
       - name: Run tests through the JIT
-        run: cargo test --release --test integration
+        run: cargo test --release --locked --test integration
         env:
           XB_JIT: "1"
       - name: Run fmt check
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets -- -D warnings
       # Worth repeating here rather than trusting the Linux job: this is the
       # only step that drives link.exe over whole programs, and the Win64
       # runtime is the half that cannot be run anywhere else.

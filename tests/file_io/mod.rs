@@ -1051,7 +1051,7 @@ CLOSE 1
     assert_eq!(crate::common::lines(&output), &["5  10", "rec"]);
 
     let err = crate::common::compile_only("OPEN \"X\", 1, \"f\"\n").unwrap_err();
-    assert!(err.contains("not O, I, A or R"), "got: {}", err.stderr);
+    assert!(err.contains("not O, I, A, R or B"), "got: {}", err.stderr);
 }
 
 /// An empty field between commas reads as 0 or "", and the field after it is
@@ -1153,4 +1153,357 @@ END
     )
     .unwrap();
     assert_eq!(crate::common::lines(&out), vec!["52"]);
+}
+
+/// Negative GET/PUT record numbers raise Illegal function call, embedded NUL
+/// in a filename raises Bad file name, and closing a RANDOM file resets its
+/// record length when the slot is reused sequentially.
+#[test]
+fn test_file_edge_cases_negative_rec_nul_name_and_reclen_reset() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+OPEN "r.dat" FOR RANDOM AS #1 LEN = 8
+GET #1, -3
+PRINT "e1"; E
+E = 0
+CLOSE #1
+OPEN "bad" + CHR$(0) + "name.txt" FOR OUTPUT AS #2
+PRINT "e2"; E
+E = 0
+OPEN "s.txt" FOR OUTPUT AS #1
+PRINT #1, "hi"
+LOCK #1
+UNLOCK #1
+CLOSE #1
+PRINT "e3"; E
+END
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["e1 5", "e2 64", "e3 0"]);
+}
+
+/// OS & filesystem statements (`MKDIR`, `CHDIR`, `NAME ... AS ...`, `KILL`,
+/// `RMDIR`), `ENVIRON`/`ENVIRON$`, `SHELL`, `SLEEP`, `FREEFILE`, and
+/// contextual keyword variable names (`NAME$`, `KILL`, `SLEEP`).
+#[test]
+fn test_os_filesystem_environ_shell_sleep_and_freefile() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+
+' Contextual keywords remain usable as variables.
+NAME$ = "Bob"
+KILL = 5
+SLEEP = 10
+PRINT NAME$; KILL; SLEEP
+
+' FREEFILE allocates lowest free slot and raises 67 when full.
+F1 = FREEFILE
+OPEN "f1.txt" FOR OUTPUT AS #F1
+F2 = FREEFILE
+PRINT #F1, "hello"
+CLOSE #F1
+F3 = FREEFILE
+PRINT F1; F2; F3
+
+' MKDIR, CHDIR, NAME, KILL, RMDIR and trapped errors.
+MKDIR "sub"
+CHDIR "sub"
+OPEN "a.txt" FOR OUTPUT AS #1
+PRINT #1, "data"
+CLOSE #1
+NAME "a.txt" AS "b.txt"
+OPEN "c.txt" FOR OUTPUT AS #1
+CLOSE #1
+E = 0: NAME "b.txt" AS "c.txt"
+PRINT "dup"; E
+KILL "b.txt"
+KILL "c.txt"
+E = 0: KILL "missing.txt"
+PRINT "miss"; E
+CHDIR ".."
+RMDIR "sub"
+E = 0: CHDIR "no_such_dir"
+PRINT "nodir"; E
+
+' ENVIRON and ENVIRON$.
+ENVIRON "XB64_TEST_VAR=HelloWorld"
+PRINT ENVIRON$("XB64_TEST_VAR")
+ENVIRON "XB64_TEST_VAR="
+PRINT "["; ENVIRON$("XB64_TEST_VAR"); "]"
+E = 0: ENVIRON "NO_EQUALS"
+PRINT "badeq"; E
+
+' SHELL runs a command.
+SHELL "echo from-shell"
+
+' SLEEP 0 returns cleanly on empty stdin; negative SLEEP raises 5.
+SLEEP 0
+E = 0: SLEEP -1
+PRINT "badsleep"; E
+
+' FREEFILE raises 67 (Too many files) when all 15 slots are open.
+FOR I = 1 TO 15
+    OPEN "slot" + LTRIM$(STR$(I)) + ".txt" FOR OUTPUT AS #I
+NEXT I
+E = 0: X = FREEFILE
+PRINT "full"; E
+CLOSE
+END
+
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec![
+            "Bob 5  10",
+            "1  2  1",
+            "dup 58",
+            "miss 53",
+            "nodir 76",
+            "HelloWorld",
+            "[]",
+            "badeq 5",
+            "from-shell",
+            "badsleep 5",
+            "full 67",
+        ]
+    );
+}
+
+/// QuickBASIC binary and record I/O: OPEN FOR BINARY, default-mode OPEN AS #n,
+/// SEEK statement & SEEK() function, GET/PUT #n, [pos], var (scalars, fixed &
+/// variable strings, nested TYPE records), LEN(var), and LSET/RSET on DEFSTR /
+/// DIM AS STRING.
+#[test]
+fn test_quickbasic_binary_and_record_file_io() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+TYPE Meta
+    Tag AS STRING * 4
+    Flags AS INTEGER
+END TYPE
+TYPE Item
+    Id AS LONG
+    Price AS DOUBLE
+    Score AS SINGLE
+    Info AS Meta
+END TYPE
+
+DIM A AS Item
+DIM B AS Item
+DIM I%
+DIM L&
+DIM S!
+DIM D#
+PRINT LEN(I%); LEN(L&); LEN(S!); LEN(D#); LEN(A)
+
+' Default-mode OPEN (RANDOM) with LEN = LEN(A) and direct TYPE GET/PUT.
+A.Id = 100001
+A.Price = 19.75
+A.Score = 3.5!
+A.Info.Tag = "BOOK"
+A.Info.Flags = -7
+
+OPEN "items.dat" AS #1 LEN = LEN(A)
+PUT #1, 2, A
+PUT #1, 1, A
+PRINT "seek_after_put"; SEEK(1); LOC(1)
+SEEK #1, 2
+PRINT "seek_after_seek"; SEEK(1)
+GET #1, , B
+CLOSE #1
+PRINT B.Id; B.Price; B.Score; B.Info.Tag; B.Info.Flags
+
+' OPEN FOR BINARY: direct scalars, variable-length strings, SEEK, LOC, LOF.
+OPEN "bin.dat" FOR BINARY AS #2
+X% = 12345
+Y& = -987654
+S$ = "Hello!"
+PUT #2, 1, X%
+PUT #2, , Y&
+PUT #2, , S$
+PRINT "bin_pos"; SEEK(2); LOC(2); LOF(2)
+
+SEEK #2, 1
+X2% = 0: Y2& = 0: S2$ = SPACE$(6)
+GET #2, , X2%
+GET #2, , Y2&
+GET #2, , S2$
+' Random byte offset read inside the string.
+PART$ = SPACE$(3)
+GET #2, 7, PART$
+CLOSE #2
+PRINT X2%; Y2&; S2$; "|"; PART$
+
+' LSET/RSET/FIELD on DIM AS STRING (without `$` suffix).
+DIM Fld AS STRING
+OPEN "fstr.dat" FOR RANDOM AS #3 LEN = 6
+FIELD #3, 6 AS Fld
+LSET Fld = "AB"
+PUT #3, 1
+RSET Fld = "XY"
+PUT #3, 2
+GET #3, 1
+PRINT "["; Fld; "]";
+GET #3, 2
+PRINT "["; Fld; "]"
+CLOSE #3
+
+' Unaligned packed TYPE fields (INTEGER at 0, DOUBLE at 2, STRING*3 at 10, LONG at 13).
+TYPE PackedUnaligned
+    A AS INTEGER
+    B AS DOUBLE
+    C AS STRING * 3
+    D AS LONG
+END TYPE
+DIM U1 AS PackedUnaligned
+DIM U2 AS PackedUnaligned
+U1.A = -123: U1.B = 3.125: U1.C = "XYZ": U1.D = 400000
+OPEN "unaligned.dat" FOR BINARY AS #4
+PUT #4, 1, U1
+GET #4, 1, U2
+CLOSE #4
+PRINT LEN(U1); U2.A; U2.B; U2.C; U2.D
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec![
+            "2  4  4  8  22",
+            "seek_after_put 2  1",
+            "seek_after_seek 2",
+            "100001  19.75  3.5 BOOK-7",
+            "bin_pos 13  12  12",
+            "12345 -987654 Hello!|Hel",
+            "[AB    ][    XY]",
+            "17 -123  3.125 XYZ 400000",
+        ]
+    );
+}
+
+/// Review finding #6: `PUT` to a failing stream (`/dev/full` on Linux) must
+/// raise a trappable error rather than reporting success.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_put_reports_write_failure() {
+    let out = compile_and_run(
+        r#"
+ON ERROR GOTO H
+A$ = "hello"
+OPEN "/dev/full" FOR BINARY AS #1
+E1 = 0: PUT #1, , A$
+CLOSE #1
+OPEN "/dev/full" FOR RANDOM AS #2 LEN = 16
+FIELD #2, 16 AS F$
+LSET F$ = "hello"
+E2 = 0: PUT #2, 1
+E3 = 0: PUT #2, 1, A$
+CLOSE #2
+PRINT E1; E2; E3
+END
+H:
+IF E1 = 0 THEN
+    E1 = ERR
+ELSEIF E2 = 0 THEN
+    E2 = ERR
+ELSE
+    E3 = ERR
+END IF
+RESUME NEXT
+"#,
+    )
+    .unwrap();
+    let nums: Vec<i32> = out
+        .split_whitespace()
+        .map(|s| s.parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(nums.len(), 3, "got: {out:?}");
+    assert!(
+        nums.iter().all(|&e| e != 0),
+        "expected non-zero errors, got {nums:?}"
+    );
+}
+
+/// Review finding #7: `SLEEP` with no argument (or 0) must discard the whole
+/// pause line through newline rather than eating one byte of the next `INPUT`.
+#[test]
+fn test_sleep_zero_does_not_steal_input_bytes() {
+    let out = crate::common::compile_and_run_with_stdin(
+        "SLEEP\nINPUT A$\nPRINT \"[\"; A$; \"]\"\n",
+        "xyz\nreal\n",
+    )
+    .unwrap();
+    assert!(out.contains("[real]"), "got: {out:?}");
+}
+
+/// Review finding #9: `GET`/`PUT` of a record larger than the thread stack
+/// (e.g. >10 MB) must use a heap staging buffer rather than overflowing the
+/// stack.
+#[test]
+fn test_get_put_huge_record_does_not_overflow_stack() {
+    let mut src = String::from("TYPE HugeRec\n");
+    for i in 0..320 {
+        src.push_str(&format!("  F{i} AS STRING * 32767\n"));
+    }
+    src.push_str("END TYPE\n");
+    src.push_str(
+        r#"
+DIM A AS HugeRec
+DIM B AS HugeRec
+A.F0 = "START"
+A.F319 = "FINISH"
+OPEN "huge.dat" FOR BINARY AS #1
+PUT #1, 1, A
+GET #1, 1, B
+CLOSE #1
+KILL "huge.dat"
+PRINT LEN(A); RTRIM$(B.F0); "|"; RTRIM$(B.F319)
+"#,
+    );
+    let (out, _tmp) = compile_and_run_with_files(&src, |_| Ok(())).unwrap();
+    assert_eq!(crate::common::lines(&out), vec!["10485440 START|FINISH"]);
+}
+
+/// Review finding #10: `NAME "a1" AS "nodir/b"` when `"a1"` exists and the
+/// destination directory is missing must report error 76 (Path not found),
+/// not 53 (File not found).
+#[test]
+fn test_name_missing_dest_dir_reports_path_not_found() {
+    let (out, _tmp) = compile_and_run_with_files(
+        r#"
+ON ERROR GOTO H
+OPEN "a1" FOR OUTPUT AS #1
+PRINT #1, "hi"
+CLOSE #1
+E = 0: NAME "a1" AS "nodir/b"
+PRINT "nodir_err"; E
+E = 0: NAME "missing_src" AS "b"
+PRINT "nosrc_err"; E
+KILL "a1"
+END
+H:
+E = ERR
+RESUME NEXT
+"#,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::common::lines(&out),
+        vec!["nodir_err 76", "nosrc_err 53"]
+    );
 }

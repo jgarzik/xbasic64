@@ -1,14 +1,15 @@
 //! Signatures of the runtime helpers that generated code calls
 //!
-//! The runtime is hand-written assembly, so nothing but its comments states what
-//! a helper takes and returns. This table states it once, in a form a code
-//! generator can use: a backend that builds calls from signatures (rather than
-//! by placing values in registers itself) needs exactly this, and the `fallible`
-//! flag tells any backend which calls an `ON ERROR` handler can interrupt.
+//! This table states the signature of every `rt/` helper generated code calls,
+//! whether it can raise a trappable runtime error (`fallible`), whether it
+//! never returns (`noreturn`), and whether its string result is a fresh heap
+//! allocation (`fresh`). Unit tests read a static call graph from `rt/src` to
+//! verify that `fallible` and `fresh` stay in sync with the runtime.
 //!
-//! Every helper follows its platform's standard C ABI for the types listed, so
-//! one signature serves both System V and Win64. A string result is a (pointer,
-//! length) pair, which both ABIs return in `rax:rdx`.
+//! On x86-64 every helper uses the System V ABI (even on Windows) so a string
+//! result returns in two registers (`rax:rdx`), matching Cranelift's two-value
+//! return; on aarch64 the platform C convention already returns two words in
+//! two registers.
 //!
 //! Integer arguments are all listed as `I64`, because codegen always fills the
 //! whole register and some helpers read all of it; a helper that only reads
@@ -40,9 +41,9 @@ pub struct RtHelper {
     pub rets: &'static [Ty],
     /// Whether the helper can raise a trappable runtime error.
     ///
-    /// Conservative: true when some path through the helper, in either
-    /// runtime tree, reaches `_rt_error`. A test recomputes this from the
-    /// assembly, so it cannot drift from the code.
+    /// True when some path through the helper in `rt/src` reaches
+    /// `raise_with_code`. A test recomputes this from the runtime sources so
+    /// it cannot drift from the code.
     pub fallible: bool,
     /// Whether the helper never returns. Set for helpers that end the
     /// program; `_rt_error` is not one of them, since it returns when a
@@ -85,6 +86,7 @@ const fn noreturn(mut helper: RtHelper) -> RtHelper {
 /// Every helper generated code may call, by name.
 pub static HELPERS: &[RtHelper] = &[
     // Program lifetime and errors
+    h("_rt_set_args", &[I64, I64], &[]),
     h("_rt_platform_init", &[], &[]),
     noreturn(h("_rt_end", &[], &[])),
     noreturn(h("_rt_stop", &[I64], &[])),
@@ -122,10 +124,11 @@ pub static HELPERS: &[RtHelper] = &[
     fallible(h("_rt_file_print_char", &[I64, I64], &[])),
     fallible(h("_rt_file_print_newline", &[I64], &[])),
     // PRINT USING: (file, format pointer, format length), then each value
-    h("_rt_using_start", &[I64, I64, I64], &[]),
+    fallible(h("_rt_using_start", &[I64, I64, I64], &[])),
     fallible(h("_rt_using_num", &[F64], &[])),
     fallible(h("_rt_using_str", &[I64, I64], &[])),
     fallible(h("_rt_using_end", &[], &[])),
+    h("_rt_using_abort", &[], &[]),
     // Files
     // (name pointer, name length, mode, file)
     fallible(h("_rt_file_open", &[I64, I64, I64, I64], &[])),
@@ -133,6 +136,7 @@ pub static HELPERS: &[RtHelper] = &[
     fallible(h("_rt_file_open_random", &[I64, I64, I64, I64], &[])),
     h("_rt_file_close", &[I64], &[]),
     h("_rt_file_close_all", &[], &[]),
+    fallible(h("_rt_freefile", &[], &[I32])),
     fallible(h("_rt_width", &[I64, I64], &[])),
     fallible(h("_rt_file_input_string", &[I64], STR)),
     fallible(h("_rt_file_input_number", &[I64], &[F64])),
@@ -149,6 +153,12 @@ pub static HELPERS: &[RtHelper] = &[
     // (file, record, line)
     fallible(h("_rt_file_get", &[I64, I64, I64], &[])),
     fallible(h("_rt_file_put", &[I64, I64, I64], &[])),
+    // (file, record_or_byte, buf_ptr, byte_len, line)
+    fallible(h("_rt_file_read_bytes", &[I64, I64, I64, I64, I64], &[])),
+    fallible(h("_rt_file_write_bytes", &[I64, I64, I64, I64, I64], &[])),
+    // SEEK #n, pos (file, pos, line) and SEEK(n)
+    fallible(h("_rt_file_seek_set", &[I64, I64, I64], &[])),
+    fallible(h("_rt_file_seek_get", &[I64], &[F64])),
     // (file, first record, last record, line)
     fallible(h("_rt_lock", &[I64, I64, I64, I64], &[])),
     fallible(h("_rt_unlock", &[I64, I64, I64, I64], &[])),
@@ -200,6 +210,17 @@ pub static HELPERS: &[RtHelper] = &[
     h("_rt_timer", &[], &[F64]),
     fallible(fresh(h("_rt_date", &[], STR))),
     fallible(fresh(h("_rt_time", &[], STR))),
+    // OS, filesystem, environment, shell, sleep, and CLI arguments
+    fallible(fresh(h("_rt_command", &[], STR))),
+    fallible(h("_rt_kill", STR, &[])),
+    fallible(h("_rt_name", &[I64, I64, I64, I64], &[])),
+    fallible(h("_rt_mkdir", STR, &[])),
+    fallible(h("_rt_rmdir", STR, &[])),
+    fallible(h("_rt_chdir", STR, &[])),
+    fallible(fresh(h("_rt_environ_get", STR, STR))),
+    fallible(h("_rt_environ_set", STR, &[])),
+    fallible(h("_rt_shell", STR, &[])),
+    fallible(h("_rt_sleep", &[I64], &[])),
 ];
 
 /// The helper called `name`.
@@ -220,7 +241,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The runtime's sources, `rt/src/*.rs`, by module name.
-    const RT_SOURCES: [(&str, &str); 11] = [
+    const RT_SOURCES: [(&str, &str); 12] = [
         ("data", include_str!("../rt/src/data.rs")),
         ("error", include_str!("../rt/src/error.rs")),
         ("file", include_str!("../rt/src/file.rs")),
@@ -228,6 +249,7 @@ mod tests {
         ("crate", include_str!("../rt/src/lib.rs")),
         ("math", include_str!("../rt/src/math.rs")),
         ("num", include_str!("../rt/src/num.rs")),
+        ("os", include_str!("../rt/src/os.rs")),
         ("print", include_str!("../rt/src/print.rs")),
         ("string", include_str!("../rt/src/string.rs")),
         ("sys", include_str!("../rt/src/sys.rs")),

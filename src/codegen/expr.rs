@@ -147,7 +147,9 @@ impl FnGen<'_> {
         match upper.as_str() {
             "CINT" => DataType::Integer,
             "LEN" | "ASC" | "INSTR" | "CLNG" => DataType::Long,
-            "EOF" | "LBOUND" | "UBOUND" | "POS" | "FRE" | "ERR" | "ERL" => DataType::Long,
+            "EOF" | "LBOUND" | "UBOUND" | "POS" | "FRE" | "ERR" | "ERL" | "FREEFILE" => {
+                DataType::Long
+            }
             "CSNG" => DataType::Single,
             _ => DataType::from_suffix(name),
         }
@@ -155,14 +157,14 @@ impl FnGen<'_> {
 
     /// Result type of a field access.
     fn field_expr_type(&self, expr: &Expr) -> DataType {
-        let (name, fields) = match Self::flatten_indexed_field_path(expr) {
-            Some((n, _, f)) => (n, f),
+        let (base, fields) = match Self::flatten_indexed_field_path(expr) {
+            Some((n, _, f)) => (self.typed_array(&n), f),
             None => match Self::flatten_field_path(expr) {
-                Some(v) => v,
+                Some((n, f)) => (self.typed_var(&n), f),
                 None => return DataType::Double,
             },
         };
-        let Some(base) = self.typed_var(&name) else {
+        let Some(base) = base else {
             return DataType::Double;
         };
         match self.field_byte_offset(&base, &fields) {
@@ -208,7 +210,7 @@ impl FnGen<'_> {
             (DataType::Single, DataType::Double) => self.b.ins().fpromote(types::F64, x),
             (DataType::Double, DataType::Single) => {
                 let s = self.b.ins().fdemote(types::F32, x);
-                self.check_float(s, DataType::Single);
+                self.check_float(s);
                 s
             }
             (DataType::Single | DataType::Double, DataType::Integer | DataType::Long) => {
@@ -462,7 +464,7 @@ impl FnGen<'_> {
                         BinaryOp::Sub => self.b.ins().fsub(l, r),
                         _ => self.b.ins().fmul(l, r),
                     };
-                    self.check_float(v, work);
+                    self.check_float(v);
                     v
                 }
             }
@@ -479,7 +481,7 @@ impl FnGen<'_> {
                     self.raise_if(z, RtError::DivideByZero);
                 }
                 let v = self.b.ins().fdiv(l, r);
-                self.check_float(v, DataType::Double);
+                self.check_float(v);
                 v
             }
             BinaryOp::IntDiv | BinaryOp::Mod => {
@@ -542,7 +544,7 @@ impl FnGen<'_> {
             let nan = self.b.ins().fcmp(FloatCC::Unordered, v, v);
             self.raise_if(nan, RtError::Domain);
         }
-        self.check_float(v, DataType::Double);
+        self.check_float(v);
         v
     }
 

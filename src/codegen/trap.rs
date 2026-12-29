@@ -36,39 +36,55 @@ impl FnGen<'_> {
     }
 
     /// Where a trapped error at this check site goes: the error exit, or --
-    /// when the statement has strings live here -- a cold block of the
-    /// site's own that frees them first. Whichever way the handler resumes,
-    /// the statement is done with them: a retry makes them again.
+    /// when the statement has resources live here -- a cold block of the
+    /// site's own that releases them first. Whichever way the handler
+    /// resumes, the statement is done with them: a retry makes them again.
     pub(super) fn trap_exit(&mut self) -> Block {
         let exit = self.error_exit();
-        if self.temps.is_empty() && self.str_slots.is_empty() {
+        if self.temps.is_empty()
+            && self.str_slots.is_empty()
+            && self.locked_arrays.is_empty()
+            && self.using_depth == 0
+        {
             return exit;
         }
         let b = self.b.create_block();
         self.b.set_cold_block(b);
-        let (temps, slots) = (self.temps.clone(), self.str_slots.clone());
-        self.cleanups.push((b, exit, temps, slots));
+        self.cleanups.push(Cleanup {
+            block: b,
+            exit,
+            temps: self.temps.clone(),
+            slots: self.str_slots.clone(),
+            locks: self.locked_arrays.clone(),
+            using_depth: self.using_depth,
+        });
         b
     }
 
     /// The cold blocks `trap_exit` made. Each has one predecessor, its
     /// check site, which every value it frees dominates.
     pub(super) fn fill_cleanups(&mut self) {
-        for (block, exit, temps, slots) in std::mem::take(&mut self.cleanups) {
-            self.b.switch_to_block(block);
-            for p in temps {
+        for c in std::mem::take(&mut self.cleanups) {
+            self.b.switch_to_block(c.block);
+            for p in c.temps {
                 self.call("free", &[p]);
             }
-            for loc in slots {
+            for loc in c.slots {
                 self.free_slot_str(loc);
             }
-            self.b.ins().jump(exit, &[]);
+            for info in c.locks {
+                self.add_lock(info, -1);
+            }
+            for _ in 0..c.using_depth {
+                self.call("_rt_using_abort", &[]);
+            }
+            self.b.ins().jump(c.exit, &[]);
         }
     }
 
     /// Where this function goes to be left on the way to a RESUME label.
     fn unwind(&mut self) -> Block {
-        if self.kind == FnKind::Proc {
+        if matches!(self.kind, FnKind::Proc | FnKind::Clear) {
             return self.exit_block.expect("a procedure has an exit");
         }
         match self.unwind_block {
@@ -210,7 +226,7 @@ impl FnGen<'_> {
                     self.b.ins().trap(TrapCode::unwrap_user(1));
                 }
                 FnKind::Handler => self.handler_return(3),
-                FnKind::Proc => unreachable!("a procedure unwinds through its epilogue"),
+                FnKind::Proc | FnKind::Clear => unreachable!("unwinds through its epilogue"),
             }
         }
     }

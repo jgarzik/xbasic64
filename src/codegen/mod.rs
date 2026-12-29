@@ -166,6 +166,8 @@ enum FnKind {
     /// ON ERROR target when an error is trapped, returning to the fault site
     /// when it RESUMEs.
     Handler,
+    /// `_clear_module_state`: resets every module scalar, record, and array.
+    Clear,
 }
 
 /// A value produced by an expression.
@@ -233,6 +235,17 @@ struct VarInfo {
     data_type: DataType,
 }
 
+/// Cold cleanup block emitted by `trap_exit` to release statement-scoped
+/// resources before jumping to the statement's error exit.
+struct Cleanup {
+    block: Block,
+    exit: Block,
+    temps: Vec<Value>,
+    slots: Vec<Loc>,
+    locks: Vec<ArrayInfo>,
+    using_depth: usize,
+}
+
 /// An array's descriptor and its rank.
 #[derive(Clone, Copy, Debug)]
 struct ArrayInfo {
@@ -269,6 +282,8 @@ pub struct CodeGen<M: ?Sized = dyn Module> {
     opts: Options,
     /// Whether the program contains `ON ERROR`, and so pays for trapping.
     traps: bool,
+    /// Whether the program contains `CLEAR`.
+    has_clear: bool,
     /// Whether GOSUB is used, so the GOSUB stack exists.
     gosub_used: bool,
     clif: Option<String>,
@@ -382,6 +397,7 @@ pub fn lower<M: Module + 'static>(
         symbols,
         opts,
         traps: false,
+        has_clear: false,
         gosub_used: false,
         clif: want_clif.then(String::new),
         funcs: HashMap::new(),
@@ -432,10 +448,20 @@ impl CodeGen {
         if self.traps {
             self.compile_function(FnKind::Handler, None, program)?;
         }
-        for stmt in &program.statements {
+        // Compile every SUB, FUNCTION, and DEF FN (including DEF FN nested
+        // inside compound statements like FOR or IF, as in classic BASIC).
+        let mut procs: Vec<&Stmt> = Vec::new();
+        crate::sema::walk_stmts(&program.statements, &mut |stmt: &Stmt| {
             if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
-                self.compile_function(FnKind::Proc, Some(stmt), program)?;
+                procs.push(stmt);
             }
+        });
+        for stmt in procs {
+            self.compile_function(FnKind::Proc, Some(stmt), program)?;
+        }
+        // Compiled last so every module variable, record, and array is known.
+        if self.has_clear {
+            self.compile_function(FnKind::Clear, None, program)?;
         }
 
         self.define_data()?;
@@ -566,6 +592,7 @@ impl CodeGen {
     fn preprocess(&mut self, stmt: &Stmt, in_main: bool) {
         match &stmt.kind {
             StmtKind::Data(values) => self.data_items.extend(values.clone()),
+            StmtKind::Clear(_) => self.has_clear = true,
             StmtKind::Gosub(_) | StmtKind::OnGosub { .. } => self.gosub_used = true,
             StmtKind::OnError(t) => {
                 self.traps = true;
@@ -633,23 +660,43 @@ impl CodeGen {
     /// Declare `main`, every procedure and the handler, so that any function
     /// may call any other whatever order they are compiled in.
     fn declare_procedures(&mut self, program: &Program) -> Result<(), String> {
-        let mut sig = Signature::new(self.call_conv);
-        sig.returns.push(AbiParam::new(types::I32));
+        let mut main_sig = Signature::new(self.call_conv);
+        main_sig.params.push(AbiParam::new(types::I32));
+        main_sig.params.push(AbiParam::new(types::I64));
+        main_sig.returns.push(AbiParam::new(types::I32));
         let id = self
             .module
-            .declare_function("main", Linkage::Export, &sig)
+            .declare_function("main", Linkage::Export, &main_sig)
             .map_err(|e| e.to_string())?;
         self.funcs.insert("main".to_string(), id);
 
         if self.traps {
+            let mut handler_sig = Signature::new(self.call_conv);
+            handler_sig.returns.push(AbiParam::new(types::I32));
             let id = self
                 .module
-                .declare_function("_err_handler_fn", Linkage::Local, &sig)
+                .declare_function("_err_handler_fn", Linkage::Local, &handler_sig)
                 .map_err(|e| e.to_string())?;
             self.funcs.insert("_err_handler_fn".to_string(), id);
         }
 
-        for stmt in &program.statements {
+        if self.has_clear {
+            let mut clear_sig = Signature::new(self.call_conv);
+            clear_sig.params.push(AbiParam::new(types::I64));
+            let id = self
+                .module
+                .declare_function("_clear_module_state", Linkage::Local, &clear_sig)
+                .map_err(|e| e.to_string())?;
+            self.funcs.insert("_clear_module_state".to_string(), id);
+        }
+
+        let mut procs: Vec<&Stmt> = Vec::new();
+        crate::sema::walk_stmts(&program.statements, &mut |stmt: &Stmt| {
+            if matches!(stmt.kind, StmtKind::Sub { .. } | StmtKind::Function { .. }) {
+                procs.push(stmt);
+            }
+        });
+        for stmt in procs {
             let (name, params, is_function) = match &stmt.kind {
                 StmtKind::Sub { name, params, .. } => (name, params, false),
                 StmtKind::Function { name, params, .. } => (name, params, true),
@@ -837,6 +884,7 @@ impl CodeGen {
         let sym = match (kind, proc.map(|s| &s.kind)) {
             (FnKind::Main, _) => "main".to_string(),
             (FnKind::Handler, _) => "_err_handler_fn".to_string(),
+            (FnKind::Clear, _) => "_clear_module_state".to_string(),
             (FnKind::Proc, Some(StmtKind::Sub { name, .. } | StmtKind::Function { name, .. })) => {
                 format!("_proc_{}", mangle(&name.to_uppercase()))
             }
@@ -857,6 +905,7 @@ impl CodeGen {
             match (kind, proc) {
                 (FnKind::Main, _) => f.gen_main(program),
                 (FnKind::Handler, _) => f.gen_handler(program),
+                (FnKind::Clear, _) => f.gen_clear(),
                 (FnKind::Proc, Some(stmt)) => f.gen_procedure(stmt),
                 _ => unreachable!(),
             }
@@ -914,6 +963,12 @@ struct FnGen<'a> {
     /// for by-reference arguments, a SELECT's string selector -- freed by
     /// whoever pushed them, and on the way to its fault block.
     str_slots: Vec<Loc>,
+    /// Arrays currently locked by in-progress call argument evaluation, so
+    /// a trapped error before the call unlocks them cleanly.
+    locked_arrays: Vec<ArrayInfo>,
+    /// Active PRINT USING frames started in this statement (0 or 1), popped
+    /// on trapped error so nested or retried PRINT USING never leaks frames.
+    using_depth: usize,
     /// Whether this statement calls a user FUNCTION, which could free a
     /// string value already loaded: string loads are then copies.
     copy_loads: bool,
@@ -935,8 +990,8 @@ struct FnGen<'a> {
     gosub_first: usize,
     gosub_blocks: Vec<Block>,
     gosub_next: usize,
-    /// Enclosing loops, innermost last: (is FOR, exit block).
-    loop_stack: Vec<(bool, Block)>,
+    /// Enclosing loops, innermost last: (loop kind, exit block).
+    loop_stack: Vec<(LoopKind, Block)>,
     /// A procedure's epilogue, which EXIT SUB and an unwind go to.
     exit_block: Option<Block>,
 
@@ -946,9 +1001,9 @@ struct FnGen<'a> {
     cur_stmt: Option<(usize, Block, Block)>,
     /// Fault blocks wanted so far: (fault, start, next).
     faults: HashMap<usize, (Block, Block, Block)>,
-    /// Cold blocks that free what a check site had live, then go on to its
-    /// error exit: (block, exit, temporaries, string slots).
-    cleanups: Vec<(Block, Block, Vec<Value>, Vec<Loc>)>,
+    /// Cold blocks that release what a check site had live, then go on to
+    /// its error exit.
+    cleanups: Vec<Cleanup>,
     /// Where this function goes to be left on the way to a RESUME label.
     unwind_block: Option<Block>,
     /// The handler's return, taking the code it returns.
@@ -992,6 +1047,8 @@ impl<'a> FnGen<'a> {
             zeroed_slots: Vec::new(),
             temps: Vec::new(),
             str_slots: Vec::new(),
+            locked_arrays: Vec::new(),
+            using_depth: 0,
             copy_loads: false,
             ssa: HashMap::new(),
             ssa_enabled: false,
@@ -1496,7 +1553,7 @@ impl<'a> FnGen<'a> {
     /// of the difference with itself say so, with no constant to load: the
     /// `|v| >= inf` form this replaced rebuilt both its mask and infinity in
     /// every iteration of a loop.
-    fn check_float(&mut self, v: Value, _ty: DataType) {
+    fn check_float(&mut self, v: Value) {
         if !self.cg.opts.checks {
             return;
         }

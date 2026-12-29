@@ -122,3 +122,56 @@ fn test_run_agrees_with_an_executable_on_the_megatest() {
     assert_eq!(jit.stdout, aot);
     assert!(!aot.contains("FAIL "), "{aot}");
 }
+
+/// COMMAND$ returns trailing command-line arguments (preserving case) in both
+/// `xbasic64 run prog.bas -- args...` and a compiled AOT executable.
+#[test]
+fn test_command_args_in_jit_and_aot() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src_path = dir.path().join("cmd.bas");
+    let exe_path = dir
+        .path()
+        .join(if cfg!(windows) { "cmd.exe" } else { "cmd" });
+    std::fs::write(&src_path, "PRINT \"[\"; COMMAND$; \"]\"\n").unwrap();
+
+    // JIT with args after `--`
+    let jit = std::process::Command::new(env!("CARGO_BIN_EXE_xbasic64"))
+        .arg("run")
+        .arg(&src_path)
+        .arg("--")
+        .args(["Alpha", "--flag", "42"])
+        .output()
+        .unwrap();
+    assert!(jit.status.success(), "{:?}", jit);
+    assert_eq!(
+        String::from_utf8_lossy(&jit.stdout).trim(),
+        "[Alpha --flag 42]"
+    );
+
+    // JIT with no args
+    let jit_empty = std::process::Command::new(env!("CARGO_BIN_EXE_xbasic64"))
+        .arg("run")
+        .arg(&src_path)
+        .output()
+        .unwrap();
+    assert!(jit_empty.status.success());
+    assert_eq!(String::from_utf8_lossy(&jit_empty.stdout).trim(), "[]");
+
+    // AOT executable with args
+    let compile = std::process::Command::new(env!("CARGO_BIN_EXE_xbasic64"))
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .unwrap();
+    assert!(compile.status.success(), "{:?}", compile);
+    let aot = std::process::Command::new(&exe_path)
+        .args(["Alpha", "--flag", "42"])
+        .output()
+        .unwrap();
+    assert!(aot.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&aot.stdout).trim(),
+        "[Alpha --flag 42]"
+    );
+}

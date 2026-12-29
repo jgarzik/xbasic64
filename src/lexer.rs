@@ -176,6 +176,10 @@ pub enum Token {
     EndSelect,
     End,
     Stop,
+    /// `REM ...` comment running to end of line. Kept distinct from
+    /// `Newline` so `IF C THEN REM ...` parses as a single-line IF rather
+    /// than opening a block IF, while `IF C THEN ' ...` stays a block IF.
+    Rem,
     /// `DATA` together with its operand, captured as raw source text.
     /// See `Lexer::read_data_text` for why it is not tokenized.
     DataText(String),
@@ -244,10 +248,35 @@ pub enum Token {
     Eof,
 }
 
+/// Keywords that take a `#n` file channel immediately after them (`PRINT#1`,
+/// `INPUT#1`, `CLOSE#1`, `AS#1`, ...), so `#` must stay `Token::Hash` rather
+/// than turning the keyword into a DOUBLE-typed identifier.
+fn is_file_hash_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "PRINT"
+            | "INPUT"
+            | "WRITE"
+            | "CLOSE"
+            | "GET"
+            | "PUT"
+            | "FIELD"
+            | "LOCK"
+            | "UNLOCK"
+            | "SEEK"
+            | "WIDTH"
+            | "AS"
+    )
+}
+
 pub struct Lexer<'a> {
     chars: Peekable<Chars<'a>>,
     line: u32,
     at_line_start: bool,
+    /// True when the immediately preceding token was a numeric literal with no
+    /// intervening whitespace, enabling vintage packed keywords (`1TOQ1`,
+    /// `1ANDC1`, `0STEP-1`, `1ELSE`) without affecting normal identifiers.
+    after_number: bool,
     /// Source line of each token produced by `tokenize`, parallel to its output.
     lines: Vec<u32>,
 }
@@ -258,6 +287,7 @@ impl<'a> Lexer<'a> {
             chars: input.chars().peekable(),
             line: 1,
             at_line_start: true,
+            after_number: false,
             lines: Vec::new(),
         }
     }
@@ -279,6 +309,7 @@ impl<'a> Lexer<'a> {
         while let Some(c) = self.peek() {
             if c == ' ' || c == '\t' || c == '\r' {
                 self.advance();
+                self.after_number = false;
             } else {
                 break;
             }
@@ -286,9 +317,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_comment(&mut self) {
-        // Skip until newline
+        // Skip until newline or DOS Ctrl-Z EOF.
         while let Some(c) = self.peek() {
-            if c == '\n' {
+            if c == '\n' || c == '\x1a' {
                 break;
             }
             self.advance();
@@ -310,7 +341,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     break;
                 }
-                '\n' => break,
+                '\r' | '\n' | '\x1a' => break,
                 _ => s.push(self.advance().unwrap()),
             }
         }
@@ -337,7 +368,7 @@ impl<'a> Lexer<'a> {
         let mut in_quotes = false;
         while let Some(c) = self.peek() {
             match c {
-                '\n' => break,
+                '\n' | '\x1a' => break,
                 ':' if !in_quotes => break,
                 '"' => in_quotes = !in_quotes,
                 _ => {}
@@ -366,7 +397,10 @@ impl<'a> Lexer<'a> {
             } else if c == '.' && !is_float && !has_exponent {
                 is_float = true;
                 s.push(self.advance().unwrap());
-            } else if (c == 'e' || c == 'E' || c == 'd' || c == 'D') && !has_exponent {
+            } else if (c == 'e' || c == 'E' || c == 'd' || c == 'D')
+                && !has_exponent
+                && self.is_exponent_start()
+            {
                 has_exponent = true;
                 is_float = true;
                 s.push(self.advance().unwrap());
@@ -522,14 +556,56 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        // Check for type suffix
+        // Check for type suffix. File-channel keywords (`PRINT#1`, `CLOSE#1`,
+        // `INPUT#1`, `AS#1`, ...) leave `#` as `Token::Hash` rather than
+        // turning the keyword into a DOUBLE-typed identifier.
         if let Some(c) = self.peek()
-            && (c == '%' || c == '&' || c == '!' || c == '#' || c == '$')
+            && (c == '%'
+                || c == '&'
+                || c == '!'
+                || c == '$'
+                || (c == '#' && !is_file_hash_keyword(&s)))
         {
             s.push(self.advance().unwrap());
         }
 
         s
+    }
+
+    /// True if the `E`/`D` currently at `peek()` is followed by exponent
+    /// digits (`[+-]?[0-9]`), so `1ELSE` or `1EQV` stays `1` + keyword.
+    fn is_exponent_start(&self) -> bool {
+        match self.peek_at(1) {
+            Some(d) if d.is_ascii_digit() => true,
+            Some('+' | '-') => self.peek_at(2).is_some_and(|d| d.is_ascii_digit()),
+            _ => false,
+        }
+    }
+
+    /// When an alphabetic character immediately follows a numeric literal with
+    /// no whitespace (`1TOQ1`, `1ANDC1`, `0STEP-1`, `1ELSE`), peel off a
+    /// leading expression-following keyword if present.
+    fn try_packed_keyword(&mut self, first: char) -> Option<Token> {
+        const PACKED: &[&str] = &[
+            "STEP", "THEN", "ELSE", "AND", "XOR", "EQV", "IMP", "MOD", "TO", "OR",
+        ];
+        let f = first.to_ascii_uppercase();
+        for &kw in PACKED {
+            let bytes = kw.as_bytes();
+            if bytes[0] as char != f {
+                continue;
+            }
+            if bytes[1..].iter().enumerate().all(|(i, &b)| {
+                self.peek_at(i)
+                    .is_some_and(|c| c.to_ascii_uppercase() == b as char)
+            }) {
+                for _ in 1..bytes.len() {
+                    self.advance();
+                }
+                return keyword(kw);
+            }
+        }
+        None
     }
 
     /// Classify a scanned word as a keyword or an identifier.
@@ -590,10 +666,12 @@ impl<'a> Lexer<'a> {
             };
         }
         self.at_line_start = false;
+        let was_after_number = self.after_number;
+        self.after_number = false;
 
         let c = match self.advance() {
+            Some('\x1a') | None => return Ok(Token::Eof),
             Some(c) => c,
-            None => return Ok(Token::Eof),
         };
 
         match c {
@@ -627,7 +705,9 @@ impl<'a> Lexer<'a> {
             // start with a digit consume their own '.' in read_number.
             '.' => {
                 if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.read_number('.')
+                    let tok = self.read_number('.')?;
+                    self.after_number = true;
+                    Ok(tok)
                 } else {
                     Ok(Token::Dot)
                 }
@@ -676,32 +756,46 @@ impl<'a> Lexer<'a> {
             // &B (binary); a bare & followed by digits is octal. Previously
             // only &H was recognized, so &O17 lexed as Ident("&") plus
             // Ident("O17") and silently produced garbage.
-            '&' => match self.peek() {
-                Some('H') | Some('h') => {
-                    self.advance();
-                    self.read_radix(16, "&H")
-                }
-                Some('O') | Some('o') => {
-                    self.advance();
-                    self.read_radix(8, "&O")
-                }
-                Some('B') | Some('b') => {
-                    self.advance();
-                    self.read_radix(2, "&B")
-                }
-                Some(d) if d.is_digit(8) => self.read_radix(8, "&"),
-                _ => Err("stray '&': expected &H, &O, &B or octal digits".to_string()),
-            },
+            '&' => {
+                let tok = match self.peek() {
+                    Some('H') | Some('h') => {
+                        self.advance();
+                        self.read_radix(16, "&H")?
+                    }
+                    Some('O') | Some('o') => {
+                        self.advance();
+                        self.read_radix(8, "&O")?
+                    }
+                    Some('B') | Some('b') => {
+                        self.advance();
+                        self.read_radix(2, "&B")?
+                    }
+                    Some(d) if d.is_digit(8) => self.read_radix(8, "&")?,
+                    _ => {
+                        return Err("stray '&': expected &H, &O, &B or octal digits".to_string());
+                    }
+                };
+                self.after_number = true;
+                Ok(tok)
+            }
 
-            _ if c.is_ascii_digit() => self.read_number(c),
+            _ if c.is_ascii_digit() => {
+                let tok = self.read_number(c)?;
+                self.after_number = true;
+                Ok(tok)
+            }
 
             _ if c.is_ascii_alphabetic() => {
+                if was_after_number && let Some(kw) = self.try_packed_keyword(c) {
+                    return Ok(kw);
+                }
                 let ident = self.read_identifier(c);
 
-                // Handle REM as comment
+                // Handle REM as a line-ending comment token (distinct from
+                // Newline so `IF C THEN REM ...` is a single-line IF).
                 if ident == "REM" {
                     self.skip_comment();
-                    return Ok(Token::Newline);
+                    return Ok(Token::Rem);
                 }
 
                 // DATA's operand is raw text, not a sequence of tokens; see
@@ -1110,7 +1204,7 @@ mod tests {
         assert_eq!(tokens[0], Token::Ident("X".to_string()));
         assert_eq!(tokens[1], Token::Eq);
         assert_eq!(tokens[2], Token::Integer(1));
-        assert_eq!(tokens[3], Token::Newline); // REM becomes newline
+        assert_eq!(tokens[3], Token::Rem); // REM comment token
         assert_eq!(tokens[4], Token::Newline); // actual \n
         assert_eq!(tokens[5], Token::Ident("Y".to_string()));
     }

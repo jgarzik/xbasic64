@@ -245,9 +245,12 @@ unsafe extern "C" {
     pub fn fread(p: *mut c_void, size: usize, n: usize, f: *mut FILE) -> usize;
     pub fn fgetc(f: *mut FILE) -> c_int;
     pub fn ungetc(c: c_int, f: *mut FILE) -> c_int;
+    pub fn getenv(name: *const c_char) -> *const c_char;
+    pub fn system(cmd: *const c_char) -> c_int;
 }
 
 pub const SEEK_SET: c_int = 0;
+pub const SEEK_CUR: c_int = 1;
 pub const SEEK_END: c_int = 2;
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -293,6 +296,8 @@ pub enum OpenFailure {
     NotFound,
     /// A directory on the way to it does not exist (76).
     PathNotFound,
+    /// The target already exists (58).
+    AlreadyExists,
     /// It exists, and may not be opened so (70).
     Denied,
     /// The name cannot name a file (64).
@@ -312,6 +317,21 @@ mod unix {
         fn fseeko(f: *mut FILE, off: i64, whence: c_int) -> c_int;
         fn ftello(f: *mut FILE) -> i64;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn unlink(path: *const c_char) -> c_int;
+        fn rename(old: *const c_char, new: *const c_char) -> c_int;
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+        fn mkdir(path: *const c_char, mode: u32) -> c_int;
+        fn rmdir(path: *const c_char) -> c_int;
+        fn chdir(path: *const c_char) -> c_int;
+        fn setenv(name: *const c_char, val: *const c_char, overwrite: c_int) -> c_int;
+        fn unsetenv(name: *const c_char) -> c_int;
+        fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int;
+    }
+
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: core::ffi::c_long,
     }
 
     #[cfg(not(target_vendor = "apple"))]
@@ -329,7 +349,7 @@ mod unix {
         fn fstat(fd: c_int, buf: *mut core::ffi::c_void) -> c_int;
     }
 
-    pub fn errno() -> c_int {
+    fn errno() -> c_int {
         #[cfg(not(target_vendor = "apple"))]
         let p = unsafe { __errno_location() };
         #[cfg(target_vendor = "apple")]
@@ -366,6 +386,7 @@ mod unix {
     const EPERM: c_int = 1;
     const ENOENT: c_int = 2;
     const EACCES: c_int = 13;
+    const EEXIST: c_int = 17;
     const ENOTDIR: c_int = 20;
     const EINVAL: c_int = 22;
     const ETXTBSY: c_int = 26;
@@ -383,6 +404,7 @@ mod unix {
         match errno() {
             ENOENT => OpenFailure::NotFound,
             ENOTDIR => OpenFailure::PathNotFound,
+            EEXIST => OpenFailure::AlreadyExists,
             EACCES | EPERM | EROFS | ETXTBSY => OpenFailure::Denied,
             ENAMETOOLONG | EINVAL => OpenFailure::BadName,
             _ => OpenFailure::Other,
@@ -479,6 +501,111 @@ mod unix {
         };
         unsafe { fcntl(fileno(f), F_SETLK, &fl as *const Flock) >= 0 }
     }
+
+    /// Delete a file.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn remove_file(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { unlink(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Rename a file, failing with `AlreadyExists` if `new` exists.
+    ///
+    /// # Safety
+    /// Both `old` and `new` must be NUL-terminated.
+    pub unsafe fn rename_file(old: *const c_char, new: *const c_char) -> Result<(), OpenFailure> {
+        // Match GW-BASIC/QuickBASIC (and Windows MoveFileA): fail with
+        // File already exists (58) if destination exists.
+        if unsafe { access(new, 0) } == 0 {
+            return Err(OpenFailure::AlreadyExists);
+        }
+        if unsafe { rename(old, new) } == 0 {
+            Ok(())
+        } else {
+            let why = unsafe { open_failure(old) };
+            // If `old` exists, ENOENT came from a missing directory in `new`.
+            if why == OpenFailure::NotFound && unsafe { access(old, 0) } == 0 {
+                Err(OpenFailure::PathNotFound)
+            } else {
+                Err(why)
+            }
+        }
+    }
+
+    /// Create a directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn create_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { mkdir(path, 0o777) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Remove an empty directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn remove_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { rmdir(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Change the current working directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn change_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { chdir(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Set or unset an environment variable.
+    ///
+    /// # Safety
+    /// `key`, `val`, and `_full` must be NUL-terminated.
+    pub unsafe fn putenv_kv(
+        key: *const c_char,
+        val: *const c_char,
+        unset: bool,
+        _full: *const c_char,
+    ) -> bool {
+        if unset {
+            unsafe { unsetenv(key) == 0 }
+        } else {
+            unsafe { setenv(key, val, 1) == 0 }
+        }
+    }
+
+    pub fn default_shell() -> *const c_char {
+        let p = unsafe { super::getenv(c"SHELL".as_ptr()) };
+        if !p.is_null() && unsafe { *p != 0 } {
+            p
+        } else {
+            c"/bin/sh".as_ptr()
+        }
+    }
+
+    pub fn sleep_secs(secs: i64) {
+        let ts = Timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        };
+        unsafe { nanosleep(&ts, core::ptr::null_mut()) };
+    }
 }
 
 #[cfg(windows)]
@@ -488,13 +615,17 @@ mod windows {
 
     unsafe extern "C" {
         fn _fsopen(name: *const c_char, mode: *const c_char, share: c_int) -> *mut FILE;
-        fn _errno() -> *mut c_int;
         fn __doserrno() -> *mut u32;
         fn _fileno(f: *mut FILE) -> c_int;
         fn _get_osfhandle(fd: c_int) -> isize;
         fn _setmode(fd: c_int, mode: c_int) -> c_int;
         fn _fseeki64(f: *mut FILE, off: i64, whence: c_int) -> c_int;
         fn _ftelli64(f: *mut FILE) -> i64;
+        fn _unlink(path: *const c_char) -> c_int;
+        fn _mkdir(path: *const c_char) -> c_int;
+        fn _rmdir(path: *const c_char) -> c_int;
+        fn _chdir(path: *const c_char) -> c_int;
+        fn _putenv(spec: *const c_char) -> c_int;
     }
 
     /// OVERLAPPED, which carries LockFileEx's byte offset.
@@ -521,14 +652,13 @@ mod windows {
         pub fn GetStdHandle(which: u32) -> isize;
         pub fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
         pub fn SetConsoleMode(h: isize, mode: u32) -> i32;
+        fn MoveFileA(old: *const c_char, new: *const c_char) -> i32;
+        fn GetLastError() -> u32;
+        fn Sleep(ms: u32);
     }
 
     pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 4;
-
-    pub fn errno() -> c_int {
-        unsafe { *_errno() }
-    }
 
     /// fseek with a 64-bit offset.
     ///
@@ -583,9 +713,14 @@ mod windows {
     /// # Safety
     /// `name` must be NUL-terminated: a directory is told apart by name.
     pub unsafe fn open_failure(name: *const c_char) -> OpenFailure {
-        match unsafe { *__doserrno() } {
-            2 => OpenFailure::NotFound,     // ERROR_FILE_NOT_FOUND
-            3 => OpenFailure::PathNotFound, // ERROR_PATH_NOT_FOUND
+        map_win32_error(unsafe { *__doserrno() }, name)
+    }
+
+    fn map_win32_error(code: u32, name: *const c_char) -> OpenFailure {
+        match code {
+            2 => OpenFailure::NotFound,             // ERROR_FILE_NOT_FOUND
+            3 => OpenFailure::PathNotFound,         // ERROR_PATH_NOT_FOUND
+            80 | 183 => OpenFailure::AlreadyExists, // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
             5 => {
                 // ERROR_ACCESS_DENIED is also what opening a directory
                 // gives, and a directory is not a file to be denied: it is
@@ -630,6 +765,9 @@ mod windows {
             event: 0,
         };
         let h = unsafe { _get_osfhandle(_fileno(f)) };
+        if h == -1 {
+            return false;
+        }
         let (lo, hi) = (len as u32, (len >> 32) as u32);
         let ok = if lock {
             // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
@@ -648,14 +786,112 @@ mod windows {
         const _O_BINARY: c_int = 0x8000;
         unsafe { _setmode(fd, _O_BINARY) };
     }
+
+    /// Delete a file.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn remove_file(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { _unlink(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Rename a file, failing if `new` already exists.
+    ///
+    /// # Safety
+    /// Both `old` and `new` must be NUL-terminated.
+    pub unsafe fn rename_file(old: *const c_char, new: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { MoveFileA(old, new) } != 0 {
+            Ok(())
+        } else {
+            Err(map_win32_error(unsafe { GetLastError() }, old))
+        }
+    }
+
+    /// Create a directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn create_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { _mkdir(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Remove an empty directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn remove_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { _rmdir(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Change the current working directory.
+    ///
+    /// # Safety
+    /// `path` must be NUL-terminated.
+    pub unsafe fn change_dir(path: *const c_char) -> Result<(), OpenFailure> {
+        if unsafe { _chdir(path) } == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { open_failure(path) })
+        }
+    }
+
+    /// Set or unset an environment variable.
+    ///
+    /// # Safety
+    /// `full` must be NUL-terminated (`"KEY=VALUE"` or `"KEY="`).
+    pub unsafe fn putenv_kv(
+        _key: *const c_char,
+        _val: *const c_char,
+        _unset: bool,
+        full: *const c_char,
+    ) -> bool {
+        unsafe { _putenv(full) == 0 }
+    }
+
+    pub fn default_shell() -> *const c_char {
+        let p = unsafe { super::getenv(c"COMSPEC".as_ptr()) };
+        if !p.is_null() && unsafe { *p != 0 } {
+            p
+        } else {
+            c"cmd.exe".as_ptr()
+        }
+    }
+
+    pub fn sleep_secs(secs: i64) {
+        let mut remaining = secs.max(0) as u64;
+        const CHUNK: u64 = 1_000_000;
+        while remaining > 0 {
+            let step = remaining.min(CHUNK);
+            unsafe { Sleep((step * 1000) as u32) };
+            remaining -= step;
+        }
+    }
 }
 
 #[cfg(unix)]
-pub use unix::{errno, is_directory, lock, open, open_failure, seek, tell};
+pub use unix::{
+    change_dir, create_dir, default_shell, is_directory, lock, open, open_failure, putenv_kv,
+    remove_dir, remove_file, rename_file, seek, sleep_secs, tell,
+};
 #[cfg(windows)]
 pub use windows::{
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE,
     SetConsoleMode, binary_mode,
 };
 #[cfg(windows)]
-pub use windows::{errno, is_directory, lock, open, open_failure, seek, tell};
+pub use windows::{
+    change_dir, create_dir, default_shell, is_directory, lock, open, open_failure, putenv_kv,
+    remove_dir, remove_file, rename_file, seek, sleep_secs, tell,
+};
